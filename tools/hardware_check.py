@@ -3,7 +3,7 @@ import argparse
 import serial,time,json,threading,pathlib
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--port',default='/dev/cu.usbserial-0001')
-parser.add_argument('--unloaded',action='store_true',help='Confirm only USB power is connected; this test drives GPIO18/19/21/22/23/25/26/27')
+parser.add_argument('--unloaded',action='store_true',help='Confirm only USB power is connected; this test drives GPIO18/19/21/22/23/25/26/27 and pulls GPIO32/33 low as an I2C bus')
 parser.add_argument('--output-dir',type=pathlib.Path,default=pathlib.Path('/tmp/signal-workbench-check'))
 args=parser.parse_args()
 if not args.unloaded:parser.error('Disconnect targets and motor power, then pass --unloaded to run output tests.')
@@ -35,7 +35,7 @@ def command(cmd,expected_error=False,**args):
   elif obj['type']=='analog':cap=dict(obj,points=[])
   elif obj['type']=='analogPoints':cap['points']+=obj['points']
   elif obj['type']=='analogEnd':assert len(cap['points'])==cap['count'];return cap
-  elif obj['type'] in ('ack','hello','error'):
+  elif obj['type'] in ('ack','hello','error','i2cScan','i2cData'):
    assert (obj['type']=='error')==expected_error,obj
    return obj
 
@@ -46,7 +46,7 @@ def expect_pwm(cap,ch,hz,high,tolerance=3):
  return {'hz':a['hz'],'high':a['high'],'sampleUs':cap['sampleUs']}
 results={}
 try:
- hello=command('hello');assert hello['protocol']==2 and hello['adc'];results['hello']=hello
+ hello=command('hello');assert hello['protocol']==2 and hello['adc'] and hello.get('i2c'),hello;results['hello']=hello
  ch=[{'name':'Output','pin':18,'direction':'out','idle':{'kind':'pwm','hz':490,'value':550}},{'name':'Probe','pin':19,'direction':'in'}]
  command('configure',channels=ch);assert capture(ms=20)['count']==0;command('enable');assert capture(ms=20)['count']==0;command('stop');assert capture(ms=20)['count']==0;results['quietEnableAndUntouchedStop']=True;command('enable');command('signal',ch=0,signal={'kind':'pwm','hz':490,'value':1500},mode='continuous')
  results['pwm']=expect_pwm(capture(triggerCh=0,triggerEdge=1),0,490,1500)
@@ -87,6 +87,19 @@ try:
  assert all(len(row)==17 and all(0<=row[1+2*j]<=4095 for j in range(8))for row in adc['points'])
  results['adcEightChannels']={k:adc[k]for k in ['count','calibration','channels','duration']}
  command('configure',expected_error=True,channels=[{'pin':18,'direction':'analog'}]);command('analog',expected_error=True,hz=1000,ms=5000)
+ # I2C probe on unloaded GPIO32/33: no device and no external pull-ups, so the internal pull-ups make both lines idle high and nothing answers.
+ bus=dict(sda=32,scl=33,pullups=True)
+ command('configure',channels=[{'pin':19,'direction':'in'}])
+ scan=command('i2cScan',**bus);assert scan['type']=='i2cScan' and scan['idleHigh']=={'sda':True,'scl':True} and scan['externalPullups']=={'sda':False,'scl':False},scan
+ assert scan['scanned'] and scan['found']==[] and not scan['timeout'],scan;results['i2cEmptyBusScan']=scan
+ nack=command('i2cXfer',expected_error=True,addr=0x50,write='00',read=1,hz=100000,**bus);assert 'No acknowledge from 0x50' in nack['message'],nack
+ command('i2cXfer',expected_error=True,addr=0x50,read=1,sda=32,scl=32);command('i2cXfer',expected_error=True,addr=0x50,read=1,sda=34,scl=33)
+ command('i2cXfer',expected_error=True,addr=0x50,read=1,sda=19,scl=33);command('i2cXfer',expected_error=True,addr=0x50,read=0,**bus)
+ command('i2cXfer',expected_error=True,addr=0x50,write='0G',**bus);command('i2cXfer',expected_error=True,addr=0x50,read=1,hz=1000000,**bus)
+ command('configure',channels=[{'pin':18,'direction':'out','idle':{'kind':'digital','value':0}},{'pin':32,'direction':'sda'},{'pin':33,'direction':'scl'}])
+ command('configure',expected_error=True,channels=[{'pin':34,'direction':'sda'},{'pin':33,'direction':'scl'}])
+ cap=capture(ms=20);assert [a['ch'] for a in cap['analysis']]==[0],cap['analysis'];results['i2cLinesNotCaptured']=True
+ assert command('i2cScan',**bus)['found']==[];command('i2cClose');results['i2cErrors']=True
  print(json.dumps(results,indent=2))
 finally:
  ping=False

@@ -1,6 +1,7 @@
 /* Dedicated ESP32-WROOM digital signal workbench. JSON-lines over UART0.
  * Outputs start high-impedance. A host lease expires after 900 ms, on core 0.
  * Native GPIO capture and analysis run on core 1; LEDC/RMT keep timing in hardware.
+ * The I2C probe is an active bus master on a preset's SDA/SCL pins (open drain only).
  */
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include "driver/ledc.h"
 #include "driver/rmt.h"
 #include "driver/uart.h"
+#include "driver/i2c_master.h"
 #include "soc/gpio_struct.h"
 #include "hal/gpio_ll.h"
 #include "esp_cpu.h"
@@ -31,6 +33,10 @@
 #define LEASE_MS 900
 #define COMMAND_BYTES 8192
 #define MHZ 240
+#define FIRMWARE "signal-workbench/2.1"
+#define I2C_WRITE_MAX 32
+#define I2C_READ_MAX 64
+#define I2C_TIMEOUT_MS 20
 static const int out_pins[] = {4,13,14,16,17,18,19,21,22,23,25,26,27,32,33};
 static const int input_only[] = {34,35,36,39};
 static SemaphoreHandle_t io_lock, tx_lock, captured;
@@ -42,7 +48,7 @@ static volatile uint32_t cancel_epoch;
 typedef struct { cJSON *json; uint32_t epoch; } queued_command_t;
 static int configured;
 static cJSON *configuration;
-typedef struct { int pin; bool output, analog, ledc, rmt, driven; int adc_channel, adc_unit, attenuation; cJSON *idle; rmt_item32_t wave[64]; } channel_t;
+typedef struct { int pin; bool output, analog, i2c, ledc, rmt, driven; int adc_channel, adc_unit, attenuation; cJSON *idle; rmt_item32_t wave[64]; } channel_t;
 static channel_t channels[CHANNELS];
 static uint32_t times[CAPACITY], scratch_b[CAPACITY+2];
 /* Digital analysis and analog acquisition are serialized by the command task. */
@@ -69,8 +75,11 @@ static bool has_pin(const int *p,size_t n,int pin) { for(size_t i=0;i<n;i++) if(
 static bool output_pin(int p) { return has_pin(out_pins,sizeof out_pins/sizeof *out_pins,p); }
 static bool input_pin(int p) { return output_pin(p)||has_pin(input_only,sizeof input_only/sizeof *input_only,p); }
 static int64_t now_ms(void) { return esp_timer_get_time()/1000; }
+/* One uart_write_bytes per line: anything else writing to UART0 can't land inside a frame. */
 static void emit(cJSON *o) {
-  char *s=cJSON_PrintUnformatted(o); if(s) { xSemaphoreTake(tx_lock,portMAX_DELAY); uart_write_bytes(UART_NUM_0,"@SB ",4); uart_write_bytes(UART_NUM_0,s,strlen(s)); uart_write_bytes(UART_NUM_0,"\n",1); xSemaphoreGive(tx_lock); free(s); } cJSON_Delete(o);
+  char *s=cJSON_PrintUnformatted(o); size_t n=s?strlen(s):0; char *line=s?malloc(n+6):NULL;
+  if(line) { memcpy(line,"@SB ",4); memcpy(line+4,s,n); line[n+4]='\n'; xSemaphoreTake(tx_lock,portMAX_DELAY); uart_write_bytes(UART_NUM_0,line,n+5); xSemaphoreGive(tx_lock); }
+  free(line); free(s); cJSON_Delete(o);
 }
 static cJSON *event(const char *type) { cJSON *o=cJSON_CreateObject(); cJSON_AddStringToObject(o,"type",type); return o; }
 static void reply(cJSON *cmd,const char *error) {
@@ -180,9 +189,11 @@ static const char *apply_signal(int i,cJSON *s,bool continuous,int repeat_ms) {
 
 /* Capture raw GPIO-bank snapshots into the analysis scratch arrays. Packing
  * channels afterwards keeps the hot loop independent of the channel count. */
+/* Digital inputs, plus outputs on request; analog and I2C bus channels are never captured. */
+static bool captured_channel(int i) { return !channels[i].analog&&!channels[i].i2c&&(capture_outputs||!channels[i].output); }
 static uint8_t pack_levels(uint32_t low,uint32_t high) {
   uint8_t result=0;
-  for(int i=0;i<configured;i++)if(!channels[i].analog&&(capture_outputs||!channels[i].output)) {
+  for(int i=0;i<configured;i++)if(captured_channel(i)) {
     int p=channels[i].pin;result|=((p<32?low>>p:high>>(p-32))&1)<<i;
   }
   return result;
@@ -191,7 +202,7 @@ static void capture_task(void *unused) {
   for(;;) {
     ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
     uint32_t mask_low=0,mask_high=0;
-    for(int i=0;i<configured;i++)if(!channels[i].analog&&(capture_outputs||!channels[i].output)) {
+    for(int i=0;i<configured;i++)if(captured_channel(i)) {
       int p=channels[i].pin;if(p<32)mask_low|=1u<<p;else mask_high|=1u<<(p-32);
     }
     int tp=trigger_ch>=0?channels[trigger_ch].pin:0;
@@ -229,8 +240,8 @@ static void capture_task(void *unused) {
 static void send_capture(cJSON *cmd) {
   capture_outputs=cJSON_IsTrue(cJSON_GetObjectItem(cmd,"includeOutputs"));
   capture_ms=(int)num(cmd,"ms",60); trigger_ch=(int)num(cmd,"triggerCh",-1); trigger_edge=(int)num(cmd,"triggerEdge",1);
-  if(capture_ms<1||capture_ms>100||trigger_ch < -1||trigger_ch>=configured||trigger_edge<0||trigger_edge>2||(trigger_ch>=0&&channels[trigger_ch].analog)||(trigger_ch>=0&&channels[trigger_ch].output&&!capture_outputs)) { reply(cmd,"Capture window 1..100 ms; trigger must be a captured channel");return; }
-  bool any=false;for(int i=0;i<configured;i++)any|=!channels[i].analog&&(capture_outputs||!channels[i].output);
+  if(capture_ms<1||capture_ms>100||trigger_ch < -1||trigger_ch>=configured||trigger_edge<0||trigger_edge>2||(trigger_ch>=0&&!captured_channel(trigger_ch))) { reply(cmd,"Capture window 1..100 ms; trigger must be a captured channel");return; }
+  bool any=false;for(int i=0;i<configured;i++)any|=captured_channel(i);
   if(!any) { reply(cmd,"Configure at least one input channel");return; }
   xTaskNotifyGive(capture_handle);xSemaphoreTake(captured,portMAX_DELAY);
   cJSON *o=event("capture");cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));cJSON_AddNumberToObject(o,"initial",capture.lv0);
@@ -239,7 +250,7 @@ static void send_capture(cJSON *cmd) {
   cJSON_AddBoolToObject(o,"full",capture.n==CAPACITY);cJSON_AddBoolToObject(o,"triggered",trigger_ok);
   cJSON_AddBoolToObject(o,"includeOutputs",capture_outputs);
   cJSON *a=cJSON_AddArrayToObject(o,"analysis");
-  for(int i=0;i<configured;i++)if(!channels[i].analog&&(capture_outputs||!channels[i].output)) {
+  for(int i=0;i<configured;i++)if(captured_channel(i)) {
     sniff_res r;char line[320];sniff_analyze(&capture,i,scratch_a,scratch_b,&r);sniff_line(&r,line,sizeof line);
     cJSON *s=cJSON_CreateObject();cJSON_AddNumberToObject(s,"ch",i);cJSON_AddStringToObject(s,"kind",sniff_kind_name(r.kind));cJSON_AddStringToObject(s,"description",line);
     cJSON_AddNumberToObject(s,"hz",r.hz);cJSON_AddNumberToObject(s,"high",r.high_us);cJSON_AddNumberToObject(s,"duty",r.duty*100.0);cJSON_AddNumberToObject(s,"edges",r.edges);
@@ -297,13 +308,91 @@ static void send_analog(cJSON *cmd,uint32_t epoch) {
   }
   o=event("analogEnd");cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));emit(o);
 }
+/* ── I2C probe: an active master on two output-capable GPIOs that no digital/analog channel uses.
+ * Every command names its bus (sda, scl, pullups); the bus stays open between commands and closes on
+ * hello, configure and i2cClose. Runs on the command task under io_lock, like every pin change. ── */
+static i2c_master_bus_handle_t i2c_bus;
+static int i2c_sda=-1,i2c_scl=-1;
+static bool i2c_pullups;
+static void i2c_release_pin(int pin) { gpio_reset_pin(pin);gpio_set_direction(pin,GPIO_MODE_INPUT);gpio_set_pull_mode(pin,GPIO_FLOATING); }
+static void i2c_close(void) {
+  if(i2c_bus) { i2c_del_master_bus(i2c_bus);i2c_bus=NULL; }
+  if(i2c_sda>=0)i2c_release_pin(i2c_sda);
+  if(i2c_scl>=0)i2c_release_pin(i2c_scl);
+  i2c_sda=i2c_scl=-1;
+}
+static const char *i2c_pins(cJSON *cmd,int *sda,int *scl) {
+  *sda=(int)num(cmd,"sda",-1);*scl=(int)num(cmd,"scl",-1);
+  if(!output_pin(*sda)||!output_pin(*scl))return "SDA and SCL need output-capable GPIOs (not 34-39 or reserved pins)";
+  if(*sda==*scl)return "SDA and SCL need different GPIOs";
+  for(int i=0;i<configured;i++)if(!channels[i].i2c&&(channels[i].pin==*sda||channels[i].pin==*scl))return "An I2C pin belongs to a digital or analog channel of this preset";
+  return NULL;
+}
+static const char *i2c_open(cJSON *cmd) {
+  int sda,scl;const char *error=i2c_pins(cmd,&sda,&scl);if(error)return error;
+  bool pullups=!cJSON_IsFalse(cJSON_GetObjectItem(cmd,"pullups"));
+  if(i2c_bus&&sda==i2c_sda&&scl==i2c_scl&&pullups==i2c_pullups)return NULL;
+  i2c_close();
+  i2c_master_bus_config_t cfg={.i2c_port=I2C_NUM_0,.sda_io_num=sda,.scl_io_num=scl,.clk_source=I2C_CLK_SRC_DEFAULT,.glitch_ignore_cnt=7,.flags.enable_internal_pullup=pullups};
+  if(i2c_new_master_bus(&cfg,&i2c_bus)!=ESP_OK) { i2c_bus=NULL;i2c_release_pin(sda);i2c_release_pin(scl);return "Cannot start the I2C bus on these pins"; }
+  i2c_sda=sda;i2c_scl=scl;i2c_pullups=pullups;return NULL;
+}
+/* With the bus closed: does the line stay high against the internal ~45 kOhm pull-down? Then something
+ * outside pulls it up (the target's resistors), stronger than the pull-down. */
+static bool pulled_up_outside(int pin) {
+  gpio_reset_pin(pin);gpio_set_direction(pin,GPIO_MODE_INPUT);gpio_set_pull_mode(pin,GPIO_PULLDOWN_ONLY);
+  vTaskDelay(pdMS_TO_TICKS(2));bool high=gpio_get_level(pin);gpio_set_pull_mode(pin,GPIO_FLOATING);return high;
+}
+static void i2c_scan(cJSON *cmd) {
+  int sda,scl;const char *error=i2c_pins(cmd,&sda,&scl);if(error) { reply(cmd,error);return; }
+  i2c_close();
+  bool outside_sda=pulled_up_outside(sda),outside_scl=pulled_up_outside(scl);
+  if((error=i2c_open(cmd))) { reply(cmd,error);return; }
+  vTaskDelay(pdMS_TO_TICKS(2));
+  bool sda_high=gpio_get_level(sda),scl_high=gpio_get_level(scl),timeout=false;
+  cJSON *o=event("i2cScan");cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));
+  cJSON_AddNumberToObject(o,"sda",sda);cJSON_AddNumberToObject(o,"scl",scl);cJSON_AddBoolToObject(o,"pullups",i2c_pullups);
+  cJSON *outside=cJSON_AddObjectToObject(o,"externalPullups");cJSON_AddBoolToObject(outside,"sda",outside_sda);cJSON_AddBoolToObject(outside,"scl",outside_scl);
+  cJSON *idle=cJSON_AddObjectToObject(o,"idleHigh");cJSON_AddBoolToObject(idle,"sda",sda_high);cJSON_AddBoolToObject(idle,"scl",scl_high);
+  cJSON *found=cJSON_AddArrayToObject(o,"found");
+  if(sda_high&&scl_high)for(int a=0x08;a<=0x77;a++) {
+    esp_err_t r=i2c_master_probe(i2c_bus,(uint16_t)a,I2C_TIMEOUT_MS);
+    if(r==ESP_OK)cJSON_AddItemToArray(found,cJSON_CreateNumber(a));
+    else if(r==ESP_ERR_TIMEOUT) { timeout=true;i2c_master_bus_reset(i2c_bus);break; }
+  }
+  cJSON_AddBoolToObject(o,"scanned",sda_high&&scl_high);cJSON_AddBoolToObject(o,"timeout",timeout);
+  emit(o);
+}
+static int hex_nibble(char c) { return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1; }
+static void i2c_transfer(cJSON *cmd) {
+  int addr=(int)num(cmd,"addr",-1),hz=(int)num(cmd,"hz",100000),count=(int)num(cmd,"read",0);
+  const char *hex=str(cmd,"write","");size_t n=strlen(hex);uint8_t out[I2C_WRITE_MAX],in[I2C_READ_MAX];
+  if(addr<0x03||addr>0x77) { reply(cmd,"I2C address must be 0x03-0x77");return; }
+  if(hz<10000||hz>400000) { reply(cmd,"I2C clock must be 10000-400000 Hz");return; }
+  if(n%2||n/2>I2C_WRITE_MAX||count<0||count>I2C_READ_MAX||(!n&&!count)) { reply(cmd,"Write 0-32 hex bytes and read 0-64 bytes, at least one byte in all");return; }
+  for(size_t k=0;k<n;k+=2) { int hi=hex_nibble(hex[k]),lo=hex_nibble(hex[k+1]);if(hi<0||lo<0) { reply(cmd,"I2C write data must be hexadecimal");return; }out[k/2]=(uint8_t)(hi<<4|lo); }
+  const char *error=i2c_open(cmd);if(error) { reply(cmd,error);return; }
+  i2c_device_config_t dc={.dev_addr_length=I2C_ADDR_BIT_LEN_7,.device_address=(uint16_t)addr,.scl_speed_hz=(uint32_t)hz};
+  i2c_master_dev_handle_t d;if(i2c_master_bus_add_device(i2c_bus,&dc,&d)!=ESP_OK) { reply(cmd,"Cannot address the I2C device");return; }
+  esp_err_t r=n&&count?i2c_master_transmit_receive(d,out,n/2,in,count,I2C_TIMEOUT_MS):n?i2c_master_transmit(d,out,n/2,I2C_TIMEOUT_MS):i2c_master_receive(d,in,count,I2C_TIMEOUT_MS);
+  i2c_master_bus_rm_device(d);
+  if(r!=ESP_OK) {
+    i2c_master_bus_reset(i2c_bus);char message[120];
+    snprintf(message,sizeof message,r==ESP_ERR_TIMEOUT?"I2C bus timeout at 0x%02X: a line is held low or the clock is stretched too long":"No acknowledge from 0x%02X (%s)",addr,esp_err_to_name(r));
+    reply(cmd,message);return;
+  }
+  cJSON *o=event("i2cData");cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));cJSON_AddNumberToObject(o,"addr",addr);
+  char data[I2C_READ_MAX*2+1];for(int k=0;k<count;k++)sprintf(data+2*k,"%02X",in[k]);data[2*count]=0;
+  cJSON_AddStringToObject(o,"data",data);emit(o);
+}
 static const char *configure(cJSON *cmd) {
   cJSON *a=cJSON_GetObjectItem(cmd,"channels");int n=cJSON_GetArraySize(a); uint64_t used=0;
   if(!cJSON_IsArray(a)||n<1||n>CHANNELS)return "Configure 1..8 channels";
   for(int i=0;i<n;i++) {
     cJSON *c=cJSON_GetArrayItem(a,i);int p=(int)num(c,"pin",-1);const char *d=str(c,"direction",""); bool out=!strcmp(d,"out");
-    bool analog=!strcmp(d,"analog");
-    if(strcmp(d,"out")&&strcmp(d,"in")&&!analog)return "Channel direction must be in, out or analog";
+    bool analog=!strcmp(d,"analog"),bus=!strcmp(d,"sda")||!strcmp(d,"scl");
+    if(strcmp(d,"out")&&strcmp(d,"in")&&!analog&&!bus)return "Channel direction must be in, out, analog, sda or scl";
+    if(bus&&!output_pin(p))return "I2C SDA/SCL need output-capable GPIOs";
     if(analog&&(!has_pin(analog_pins,sizeof analog_pins/sizeof *analog_pins,p)||attenuation_index(num(c,"attenuation",12))<0))return "Choose an ADC-capable GPIO and attenuation 0, 2.5, 6 or 12 dB";
     if(!input_pin(p)||(out&&!output_pin(p)))return "Reserved, invalid, or input-only GPIO";
     if(used&(1ULL<<p))return "A GPIO can only belong to one channel";
@@ -315,9 +404,10 @@ static const char *configure(cJSON *cmd) {
   }
   /* Validation above is transactional; no pin changes before the whole map is valid. */
   for(int i=0;i<configured;i++)release_output(i);
+  i2c_close();   /* the next I2C command reopens it on the new map's pins */
   cJSON_Delete(configuration);configuration=cJSON_Duplicate(a,true);configured=n;armed=false;
   for(int i=0;i<n;i++) {
-    cJSON *c=cJSON_GetArrayItem(configuration,i);channels[i].pin=num(c,"pin",-1);channels[i].output=!strcmp(str(c,"direction","in"),"out");channels[i].idle=cJSON_GetObjectItem(c,"idle");channels[i].analog=!strcmp(str(c,"direction","in"),"analog");channels[i].attenuation=attenuation_index(num(c,"attenuation",12));
+    cJSON *c=cJSON_GetArrayItem(configuration,i);channels[i].pin=num(c,"pin",-1);channels[i].output=!strcmp(str(c,"direction","in"),"out");channels[i].idle=cJSON_GetObjectItem(c,"idle");channels[i].analog=!strcmp(str(c,"direction","in"),"analog");channels[i].i2c=!strcmp(str(c,"direction","in"),"sda")||!strcmp(str(c,"direction","in"),"scl");channels[i].attenuation=attenuation_index(num(c,"attenuation",12));
     gpio_reset_pin(channels[i].pin);gpio_set_direction(channels[i].pin,GPIO_MODE_INPUT);
     if(channels[i].analog){const char *error=setup_adc(i);if(error){configured=0;return error;}}
   }
@@ -330,10 +420,13 @@ static void command(cJSON *cmd,uint32_t epoch) {
   if(!strcmp(name,"analog")) { send_analog(cmd,epoch);return; }
   xSemaphoreTake(io_lock,portMAX_DELAY);const char *error=NULL;
   if((!strcmp(name,"enable")||!strcmp(name,"signal")||!strcmp(name,"idle"))&&epoch!=cancel_epoch){reply(cmd,"Cancelled by stop or lease expiry");xSemaphoreGive(io_lock);return;}
-  if(!strcmp(name,"hello")) { cancel_epoch++;for(int i=0;i<configured;i++)if(channels[i].output)release_output(i);armed=false;cJSON *o=event("hello");cJSON_AddStringToObject(o,"firmware","signal-workbench/2");cJSON_AddNumberToObject(o,"protocol",2);cJSON_AddNumberToObject(o,"channels",CHANNELS);cJSON_AddBoolToObject(o,"adc",true);cJSON_AddNumberToObject(o,"leaseMs",LEASE_MS);cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));emit(o); }
+  if(!strcmp(name,"i2cScan")) { i2c_scan(cmd);xSemaphoreGive(io_lock);return; }     /* these answer with their own event */
+  if(!strcmp(name,"i2cXfer")) { i2c_transfer(cmd);xSemaphoreGive(io_lock);return; }
+  if(!strcmp(name,"hello")) { cancel_epoch++;for(int i=0;i<configured;i++)if(channels[i].output)release_output(i);i2c_close();armed=false;cJSON *o=event("hello");cJSON_AddStringToObject(o,"firmware",FIRMWARE);cJSON_AddBoolToObject(o,"i2c",true);cJSON_AddNumberToObject(o,"protocol",2);cJSON_AddNumberToObject(o,"channels",CHANNELS);cJSON_AddBoolToObject(o,"adc",true);cJSON_AddNumberToObject(o,"leaseMs",LEASE_MS);cJSON_AddNumberToObject(o,"id",num(cmd,"id",0));emit(o); }
   else if(!strcmp(name,"configure"))error=configure(cmd);
   else if(!strcmp(name,"enable")) { if(!configured)error="Configure channels before enabling outputs";else { armed=true;last_ping=now_ms(); } }
   else if(!strcmp(name,"stop"))stop_all();
+  else if(!strcmp(name,"i2cClose"))i2c_close();
   else if(!strcmp(name,"signal")||!strcmp(name,"idle")) {
     int i=(int)num(cmd,"ch",-1);
     if(!armed)error="Outputs are disarmed";
@@ -370,12 +463,13 @@ static void lease_task(void *unused) {
 }
 void app_main(void) {
   for(int i=0;i<CHANNELS;i++)channels[i].pin=-1;
+  esp_log_level_set("i2c.master",ESP_LOG_NONE);esp_log_level_set("i2c.common",ESP_LOG_NONE);   /* a NACK is a result, not a log line */
   io_lock=xSemaphoreCreateMutex();tx_lock=xSemaphoreCreateMutex();captured=xSemaphoreCreateBinary();commands=xQueueCreate(16,sizeof(queued_command_t));
   uart_config_t uart={.baud_rate=921600,.data_bits=UART_DATA_8_BITS,.parity=UART_PARITY_DISABLE,.stop_bits=UART_STOP_BITS_1,.flow_ctrl=UART_HW_FLOWCTRL_DISABLE,.source_clk=UART_SCLK_APB};
   ESP_ERROR_CHECK(uart_param_config(UART_NUM_0,&uart));ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0,16384,8192,0,NULL,0));
   xTaskCreatePinnedToCore(reader_task,"commands",4096,NULL,8,NULL,0);
   xTaskCreatePinnedToCore(lease_task,"lease",4096,NULL,10,NULL,0);
   xTaskCreatePinnedToCore(capture_task,"capture",4096,NULL,15,&capture_handle,1);
-  cJSON *o=event("boot");cJSON_AddStringToObject(o,"firmware","signal-workbench/2");emit(o);
+  cJSON *o=event("boot");cJSON_AddStringToObject(o,"firmware",FIRMWARE);emit(o);
   for(;;) { queued_command_t cmd;if(xQueueReceive(commands,&cmd,portMAX_DELAY)) { command(cmd.json,cmd.epoch);cJSON_Delete(cmd.json); } }
 }

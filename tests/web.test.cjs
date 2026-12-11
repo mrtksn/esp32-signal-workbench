@@ -151,3 +151,74 @@ test('diagram imports reject executable SVG and expressions and detect calculati
  p=M.defaults()[0];p.wiring.board.pinStyle.radius='5" onload="alert(1)';assert.throws(()=>M.validatePreset(p),/presentation/);
  assert.throws(()=>W.expression({ref:'constructor.prototype'},()=>0),/Unknown/);
 });
+
+const I=require('../web/i2c.js');
+/* A register-map I²C bus: write [reg,...data] sets the pointer and writes; reads auto-increment. */
+function registerBus(devices){
+ const log=[],regs=new Map(Object.entries(devices).map(([a,map])=>{const r=new Uint8Array(256);for(const [k,v] of Object.entries(map))(Array.isArray(v)?v:[v]).forEach((b,i)=>r[Number(k)+i]=b);return [Number(a),{r,pointer:0}];}));
+ return {log,regs,xfer:async(addr,write,read)=>{const d=regs.get(addr);if(!d)throw Error('No acknowledge');log.push([addr,[...write],read]);if(write.length){d.pointer=write[0];write.slice(1).forEach((b,i)=>d.r[(write[0]+i)&255]=b);}return Array.from({length:read},(_,i)=>d.r[(d.pointer+i)&255]);}};
+}
+test('I²C identification reads ID registers only and separates chips that share an address',async()=>{
+ const bus=registerBus({0x1E:{0x0A:[0x48,0x34,0x33]},0x1C:{0x0F:0x3D},0x0C:{0x00:[0x48,0x0C]},0x68:{0x75:0x68},0x2C:{0x00:0x80}});
+ const name=async a=>(await I.identify(a,bus.xfer)).name;
+ assert.equal(await name(0x1E),'HMC5883L');assert.equal(await name(0x1C),'LIS3MDL');assert.equal(await name(0x0C),'AK09918');assert.equal(await name(0x68),'MPU-6050');assert.equal(await name(0x2C),'QMC5883P');
+ assert.ok(bus.log.every(([,write])=>write.length===1),'identification never writes a register');
+ const lis2=registerBus({0x1E:{0x4F:0x40}});assert.equal((await I.identify(0x1E,lis2.xfer)).name,'LIS2MDL');
+ const unknown=await I.identify(0x1E,registerBus({0x1E:{}}).xfer);assert.equal(unknown.name,null);assert.match(unknown.hints.join(),/HMC5883L/);
+});
+test('a data byte that happens to equal an ID does not identify a chip',async()=>{
+ /* A QMC5883L in continuous mode: register 0x00 is X data, which reads 0x10 (IST8310's ID) once, then moves. */
+ const bus=registerBus({0x0D:{0x0D:0xFF}});let reads=0;const xfer=async(a,w,r)=>{if(w[0]===0x00&&r)bus.regs.get(0x0D).r[0]=reads++?0x14:0x10;return bus.xfer(a,w,r);};
+ const d=await I.identify(0x0D,xfer);assert.equal(d.name,'QMC5883L');assert.match(d.evidence,/weak/);
+ const ist=registerBus({0x0E:{0x00:0x10}});assert.equal((await I.identify(0x0E,ist.xfer)).name,'IST8310');
+});
+test('magnetometer decoding: scales, byte order, axis order and 20-bit values',async()=>{
+ const hmc=I.chip('hmc5883l').decode([0,109,0xFF,0x93,0,0]);assert.ok(Math.abs(hmc.x-10)<.01);assert.ok(Math.abs(hmc.z+10)<.01);assert.equal(hmc.y,0);
+ assert.equal(I.chip('hmc5883l').decode([0xF0,0,0,0,0,0]).overflow,true);
+ const mmc=I.chip('mmc5603').decode([0x80,0,0x80,0x00,0x81,0x00,0,0,0]);assert.equal(mmc.x,0);assert.equal(mmc.y,0);assert.ok(Math.abs(mmc.z-4096/163.84)<1e-9);
+ const qmc=I.chip('qmc5883l').decode([0x2C,0x01,0,0,0xD4,0xFE,1]);assert.equal(qmc.x,10);assert.equal(qmc.z,-10);assert.equal(qmc.ready,true);
+ const bus=registerBus({0x0C:{0x00:[0x48,0x0C],0x10:[1,0xC8,0,0,0,0x38,0xFF,0,0]}}),d=await I.identify(0x0C,bus.xfer),s=await I.sample(d,bus.xfer);
+ assert.ok(Math.abs(s.x-30)<1e-9);assert.ok(Math.abs(s.z+30)<1e-9);assert.equal(s.ready,true);
+ assert.deepEqual(bus.log.find(([,w])=>w.length===2),[0x0C,[0x31,0x01],0],'AK0991x readout triggers a single measurement');
+ await assert.rejects(I.sample({addr:0x76,key:'bmx'},bus.xfer),/No live readout/);
+});
+test('the demo compass identifies, reads a plausible field and yields its hard-iron offset after a full turn',async()=>{
+ let now=0;const D=new I.DemoBus(()=>now),xfer=(a,w,r)=>D.xfer(a,w,r),scan=D.scan({sda:21,scl:22,pullups:true});
+ assert.deepEqual(scan.found,[0x0D,0x76]);assert.equal(scan.demo,true);
+ const d=await I.identify(0x0D,xfer);assert.equal(d.key,'qmc5883l');await I.start(d,xfer);
+ const t=I.tracker();let first=null;for(let i=0;i<300;i++){now+=100;const s=await I.sample(d,xfer);const b=I.field(s).magnitude;assert.ok(b>25&&b<70,'field '+b);t.add(s);if(!first&&t.offset())first=now;}
+ assert.ok(first>4000,'no offset before most of a turn');const o=t.offset();assert.ok(Math.abs(o.x-6)<1.5&&Math.abs(o.y+3)<1.5,JSON.stringify(o));
+});
+test('the hard-iron tracker refuses partial arcs and fits a full circle',()=>{
+ let t=I.tracker();for(let a=0;a<Math.PI;a+=.02)t.add({x:6+20*Math.cos(a),y:-3+20*Math.sin(a),z:0});assert.equal(t.offset(),null);assert.ok(t.coverage()<10);
+ t=I.tracker();for(let a=0;a<2*Math.PI;a+=.05)t.add({x:6+20*Math.cos(a),y:-3+20*Math.sin(a),z:0});const o=t.offset();assert.ok(Math.abs(o.x-6)<1e-6&&Math.abs(o.y+3)<1e-6&&Math.abs(o.radius-20)<1e-6);
+ assert.equal(I.field({x:0,y:-10,z:0}).angle,270);assert.equal(I.field({x:3,y:4,z:12}).magnitude,13);
+ assert.deepEqual(I.fromHex('0x0a 1B,ff'),[10,27,255]);assert.throws(()=>I.fromHex('ABC'),/hex/);assert.equal(I.toHex([10,255]),'0AFF');
+});
+test('the I²C compass preset validates; a bus needs one SDA and one SCL on output-capable pins',()=>{
+ const p=M.defaults().find(x=>x.id==='i2c-compass');assert.deepEqual(M.bus(p),{sda:21,scl:22,hz:100000,pullups:true});
+ assert.equal(W.defaultDiagram(p,p.channels[0]).id,'i2cDevice');assert.match(W.circuit(p,0,'i2cDevice',{sda:0,scl:1}).svg,/GPIO21 · SDA/);
+ const bad=f=>{const q=M.clone(p);f(q);return ()=>M.validatePreset(q);};
+ assert.throws(bad(q=>q.channels[1].direction='sda'),/one SDA and one SCL/);
+ assert.throws(bad(q=>q.channels.pop()),/one SDA and one SCL/);
+ assert.throws(bad(q=>q.channels[0].pin=34),/I²C line/);
+ assert.throws(bad(q=>q.i2c.hz=123),/clock/);
+ assert.throws(bad(q=>q.i2c.pullups='yes'),/pull-up/);
+ const legacy=M.clone(p);delete legacy.i2c;assert.deepEqual(M.migratePreset(legacy).i2c,{hz:100000,pullups:true});
+ assert.equal(M.bus(M.defaults()[0]),null);
+});
+test('logic captures never include ADC or I²C bus channels',()=>{
+ assert.equal(M.captured({direction:'sda'},true),false);assert.equal(M.captured({direction:'scl'},true),false);assert.equal(M.captured({direction:'analog'},true),false);
+ assert.equal(M.captured({direction:'out'},false),false);assert.equal(M.captured({direction:'out'},true),true);assert.equal(M.captured({direction:'in'},false),true);
+ const p=M.clone(M.defaults().find(x=>x.id==='i2c-compass'));p.channels.push({name:'Interrupt',pin:19,direction:'in'});
+ const c=M.demoCapture(p,20,true);assert.equal(c.analysis.length,1,'only the digital input is analyzed');
+});
+test('transport resolves I²C scan and transfer replies and rejects bus errors',async()=>{
+ const t=new Transport(()=>{},()=>{}),sent=[];t.active=true;t.writer={write:async bytes=>sent.push(JSON.parse(new TextDecoder().decode(bytes)))};
+ const reply=event=>{const p=t.pending.get(event.id);clearTimeout(p.timer);t.pending.delete(event.id);event.type==='error'?p.reject(Error(event.message)):p.resolve(event);};
+ for(const [cmd,type] of [['i2cScan','i2cScan'],['i2cXfer','i2cData']]){const run=t.command(cmd,{sda:21,scl:22});await new Promise(r=>setImmediate(r));const msg=sent.at(-1);assert.equal(msg.cmd,cmd);assert.equal(msg.sda,21);
+  /* feed the event through the real read path */
+  const enc=new TextEncoder().encode('@SB '+JSON.stringify({type,id:msg.id,found:[13],data:'FF'})+'\n');let fed=false;t.reader={read:async()=>fed?{done:true}:(fed=true,{value:enc,done:false})};t.closing=true;await t.readLoop();t.closing=false;t.active=true;
+  assert.equal((await run).type,type);}
+ const failing=t.command('i2cXfer',{addr:0x1E});await new Promise(r=>setImmediate(r));reply({type:'error',id:sent.at(-1).id,message:'No acknowledge from 0x1E (address)'});await assert.rejects(failing,/No acknowledge/);
+});

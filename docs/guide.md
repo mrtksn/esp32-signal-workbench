@@ -24,7 +24,7 @@ A preset configures up to eight logical channels in total, mixing digital inputs
 - **Generation:** pulse-width/duty PWM, digital levels and finite pulses, raw level/duration sequences, UART 8N1, and DShot150/300/600. PWM requests accept integer 1–1,000,000 Hz subject to hardware quantization. Pulse width must fit the period.
 - **RMT signals:** at most 126 half-segments / 63 symbols per channel. UART payloads are 1–12 bytes. Long intervals or low baud rates may consume extra segments and be rejected. UART/raw repeat intervals include waveform duration. DShot repeat frames have a minimum 50 µs gap.
 - **Digital capture:** UI windows 5–100 ms, up to 12,000 shared changes. Triggers wait up to 100 ms and report timeout explicitly. Inputs can be combined with output-pad readback. Polling interval is measured per capture, not a guaranteed worst-case sampling rate. Short pulses can be missed or aliased.
-- **Decoding:** automatic timing/protocol candidates plus explicit UART 8N1, I²C and eight-bit MSB-first SPI modes 0–3. I²C/SPI are passive decoders, not active bus masters. UART display supports escaped UTF-8 text, typed integers/floats, endian selection and a starting offset; application message boundaries are not inferred.
+- **Decoding:** automatic timing/protocol candidates plus explicit UART 8N1, I²C and eight-bit MSB-first SPI modes 0–3. The decoders are passive; the I²C probe below is the active I²C master. UART display supports escaped UTF-8 text, typed integers/floats, endian selection and a starting offset; application message boundaries are not inferred.
 - **Analog:** 12-bit readings, 1–1000 requested samples/s, 10–10,000 ms windows, at most 1024 points per channel. Channels convert sequentially. Live views consist of separate acquisitions with transfer gaps; this is a slow logger, not a high-speed analog oscilloscope.
 
 | ADC attenuation | Approximate characterized pin-voltage range |
@@ -35,6 +35,19 @@ A preset configures up to eight logical channels in total, mixing digital inputs
 | 12 dB | 0.15–2.45 V |
 
 Voltage estimates use factory eFuse calibration when present, otherwise a nominal reference. Accuracy near zero, source impedance, noise and saturation still matter; compare against a reference before relying on absolute voltage. A physical divider is required for higher voltages. The example 20 kΩ / 10 kΩ divider divides by three; software display scale does not protect the pin. Its optional 100 nF ADC-to-GND capacitor filters faster changes. Do not add filter capacitors to digital data lines.
+
+## I²C probe
+
+The **I²C probe** tab drives a preset's I²C bus as a master. A preset has a bus when one channel has the role *I²C SDA* and another *I²C SCL*, both on input/output GPIOs; the probe drives them open-drain, so it only ever pulls a line low. The **I²C compass · magnetometer** preset uses GPIO21 (SDA) and GPIO22 (SCL), the ESP32's usual I²C pins. Clock (10, 50, 100 or 400 kHz) and the internal pull-ups are set in the tab and saved with the preset.
+
+- **Scan:** first checks each line with the bus released: whether something on the board pulls it up, then whether it idles high with the bus running. It probes addresses 0x08–0x77 only when both lines idle high, and stops on a bus timeout. The internal pull-ups (~45 kΩ) are enough for short wires at 100 kHz; use 4.7 kΩ to 3V3 for longer wires or 400 kHz.
+- **Identification:** reads only ID registers, for every chip known to use the address. A match must read the same a second time, so a data register that happens to hold an ID byte does not count. Several ID bytes outrank one, and other chips that also fit are named. Known chips: AK09911/12/13/15/16/18, AK8963, IST8310, QMC5883L, QMC5883P, HMC5883L, LIS3MDL, LIS2MDL, MMC5603, MMC5983MA, MMC3630 and BMM150 (identified only), MPU-6050/6500/9250 and ICM IMUs, BMP180/280, BME280/680 and BMP3xx. QMC5883L has only a weak signature (register 0x0D reads FF), and its evidence says so.
+- **Live readout** (magnetometers): writes the chip's documented start-up settings, then reads about ten times per second: X, Y and Z in µT in the chip's own axes, the field strength |B| and the angle in the X–Y plane. Earth's field is 25–65 µT; much more means steel, a magnet or a motor is near. Keep the board flat and turn it slowly through a full circle: a circle fit finds the X–Y hard-iron offset once 10 of 12 directions are covered, and the corrected angle follows. The angle is not a compass heading: that needs tilt compensation and the declination for your location.
+- **Register dump** reads all 256 register addresses; **raw transfer** writes up to 32 bytes and reads up to 64, with a repeated start between them. Reading can clear status or FIFO registers on some chips, and a write goes exactly as typed.
+
+The firmware releases the bus pins (high impedance) on connect, on every configuration and with **Release pins**. Logic captures never include SDA/SCL channels. Firmware 2.0 has no probe; the tab says so, and presets with a bus refuse to configure until 2.1 is flashed.
+
+For a salvaged board, find GND and VCC with a multimeter before powering it: wire colours are not a pinout. Supply it from 3V3 only. Swapped SDA and SCL do no harm; nothing answers, so swap them and scan again.
 
 ## Presets and output behavior
 
@@ -61,7 +74,7 @@ The editor exposes ordinary text fields and advanced JSON for drawings/calculati
 
 ## Firmware and tests
 
-Install/export ESP-IDF v5.3.2, then run `idf.py -C firmware -p PORT build flash`. This repository includes the analysis core alongside the firmware, with no dependency on another checkout. Third-party SDK components retain their upstream licenses.
+CI builds the firmware with ESP-IDF v5.3.2 on every push and publishes one merged image at `firmware/signal-workbench-esp32.bin` on the site; flash it at offset 0x0 (`esptool.py --chip esp32 -p PORT write_flash 0x0 signal-workbench-esp32.bin`). To build locally, install/export ESP-IDF v5.3.2 and run `idf.py -C firmware -p PORT build flash`. This repository includes the analysis core alongside the firmware, with no dependency on another checkout. Third-party SDK components retain their upstream licenses.
 
 `npm test` runs the browser model/codec/transport/configuration tests. `npm run test:native` compiles synthetic capture tests with a C compiler and undefined-behavior sanitizer. Hardware checks require Python/pyserial (`python3 -m pip install -r tools/requirements.txt`). They deliberately drive otherwise unloaded pins:
 
@@ -69,7 +82,7 @@ Install/export ESP-IDF v5.3.2, then run `idf.py -C firmware -p PORT build flash`
 python3 tools/hardware_check.py --port PORT --unloaded --output-dir /tmp/signal-workbench-check
 ```
 
-Digital pad-readback tests previously covered independent PWM, live updates, idle behavior, UART, DShot, one-shots and heartbeat stopping. ADC transport was exercised across eight channels with floating inputs; that does not establish absolute measurement accuracy.
+The I²C section scans GPIO32/33 with nothing attached: both lines must idle high on the internal pull-ups, with no external pull-up and no device. It then checks the error replies for a missing device, bad pins and pins shared with a channel. Digital pad-readback tests previously covered independent PWM, live updates, idle behavior, UART, DShot, one-shots and heartbeat stopping. ADC transport was exercised across eight channels with floating inputs; that does not establish absolute measurement accuracy.
 
 ## Toy ESC example
 

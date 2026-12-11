@@ -26,7 +26,7 @@ class Transport{
  async readLoop(){
   const decoder=new TextDecoder();let carry='';
   try{while(this.active){const {value,done}=await this.reader.read();if(done)break;carry+=decoder.decode(value,{stream:true});if(carry.length>262144)throw Error('Device reply exceeded buffer limit.');const lines=carry.split(/\r?\n/);carry=lines.pop();for(const line of lines){const start=line.indexOf('@SB ');if(start<0)continue;let event;try{event=JSON.parse(line.slice(start+4));}catch{continue;}this.onEvent(event);
-   const p=this.pending.get(event.id);if(p&&['hello','ack','error','captureEnd','analogEnd'].includes(event.type)){clearTimeout(p.timer);this.pending.delete(event.id);event.type==='error'?p.reject(Error(event.message)):p.resolve(event);}
+   const p=this.pending.get(event.id);if(p&&['hello','ack','error','captureEnd','analogEnd','i2cScan','i2cData'].includes(event.type)){clearTimeout(p.timer);this.pending.delete(event.id);event.type==='error'?p.reject(Error(event.message)):p.resolve(event);}
   }}}catch(error){if(!this.closing)this.lost(error);}finally{if(this.active&&!this.closing)this.lost(Error('Device disconnected.'));}
  }
  lost(error){if(!this.active)return;this.active=false;this.ready=false;this.epoch++;clearInterval(this.heartbeat);for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(error);}this.pending.clear();this.onLost(error);}

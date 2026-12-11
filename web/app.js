@@ -1,10 +1,11 @@
 'use strict';
-const B=SignalBytes,Q=SignalSequence,M=SignalModel,C=SignalConfig,$=id=>document.getElementById(id),colors=C.board.colors;
+const B=SignalBytes,Q=SignalSequence,M=SignalModel,C=SignalConfig,I=SignalI2C,$=id=>document.getElementById(id),colors=C.board.colors;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=(n,d=2)=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:d}):'—';
 let presets,selectedId,connected=false,connecting=false,demo=false,armed=false,busy=false,watching=false,watchTimer=null;
 let captures=[],currentCapture=null,incoming=null,sequence=0,runEpoch=0,editorDraft=null;
 let analogCaptures=[],currentAnalog=null,incomingAnalog=null,analogWatching=false,analogTimer=null;
+let deviceInfo=null;const i2cState={busy:false,scan:null,devices:[],live:null,raw:[],demoBus:null};
 const states=new Map(),logs=[],updates=new Map(),tickets=new Map(),owners=new Map(),runningSequences=new Map(),activeOutputs=new Set(),payloadErrors=new Map(),editorByteErrors=new Map();let enabling=null;let updateTimer=null,toastTimer;
 try{const saved=localStorage.getItem('signal-workbench.presets.v1');presets=saved?JSON.parse(saved):M.defaults();if(!Array.isArray(presets)||!presets.length)throw Error('No presets');presets=presets.map(M.migratePreset);presets.forEach(M.validatePreset);selectedId=localStorage.getItem('signal-workbench.selected')||presets[0].id;}catch{presets=M.defaults();selectedId=presets[0].id;}
 try{for(const {id,marker}of C.defaults.legacy.seedPresets){if(!localStorage.getItem(marker)){if(!presets.some(p=>p.id===id))presets.push(M.defaults().find(p=>p.id===id));localStorage.setItem(marker,'1');}}}catch{}
@@ -16,13 +17,14 @@ function log(level,message){logs.push({date:new Date().toISOString(),level,messa
 function renderLog(){const search=$('logSearch').value.toLowerCase(),level=$('logLevel').value;const found=logs.filter(l=>(level==='all'||l.level===level)&&l.message.toLowerCase().includes(search));$('log').innerHTML=found.length?found.map(l=>`<div class="log-row ${l.level}"><time>${esc(new Date(l.date).toLocaleTimeString())}</time><span class="log-level">${esc(l.level)}</span><span class="log-message">${esc(l.message)}</span></div>`).join(''):'<div class="log-empty">No matching activity yet.</div>';$('log').scrollTop=$('log').scrollHeight;}
 function persist(){try{localStorage.setItem('signal-workbench.presets.v1',JSON.stringify(presets));localStorage.setItem('signal-workbench.selected',selectedId);}catch{toast('Browser storage is unavailable. Export your presets to keep a copy.');}}
 function download(name,data,type='application/json'){const url=URL.createObjectURL(new Blob([data],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
-const transport=new SignalTransport(handleDevice,error=>{connected=false;connecting=false;armed=false;clearRuntime();stopWatch();incoming=null;busy=false;notice(error.message+' Outputs return to their configured idle state when the device lease expires.','error');log('error',error.message);drawState();});
+const transport=new SignalTransport(handleDevice,error=>{connected=false;connecting=false;armed=false;deviceInfo=null;clearRuntime();stopWatch();incoming=null;busy=false;notice(error.message+' Outputs return to their configured idle state when the device lease expires.','error');log('error',error.message);drawState();});
 function drawState(){
  $('connectionState').textContent=demo?'Demo · simulated':connected?'Connected':connecting?'Connecting…':'Disconnected';$('connectionState').className='badge '+(demo?'demo':connected?'connected':'');
  $('connect').disabled=connecting||connected;$('connect').hidden=connected;$('disconnect').hidden=!connected&&!connecting;$('demoButton').textContent=demo?'Exit demo':'Try demo';$('demoButton').disabled=connecting;
  $('outputState').textContent=activeOutputs.size?activeOutputs.size+' output'+(activeOutputs.size===1?'':'s')+' active':ready()?'Ready':'Offline';$('outputState').className='badge '+(activeOutputs.size?'armed':'');
- const inputs=preset().channels.some(c=>c.direction==='in'||($('captureSources').value==='all'&&c.direction==='out'));$('capture').disabled=!ready()||busy||!inputs;$('watch').disabled=!ready()||!inputs||(!watching&&busy);$('watch').textContent=watching?'■ Stop live view':'Start live view';
+ const inputs=preset().channels.some(c=>M.captured(c,$('captureSources').value==='all'));$('capture').disabled=!ready()||busy||!inputs;$('watch').disabled=!ready()||!inputs||(!watching&&busy);$('watch').textContent=watching?'■ Stop live view':'Start live view';
  $('capture').textContent=busy?'Capturing…':'● Capture once';
+ const bus=M.bus(preset()),i2cReady=ready()&&!!bus&&(demo||!!deviceInfo?.i2c);$('i2cScan').disabled=!i2cReady||i2cState.busy;$('i2cScan').textContent=i2cState.busy?'Scanning…':'Scan bus';$('i2cRelease').disabled=!connected||!bus||i2cState.busy;$('i2cRawSend').disabled=!i2cReady;
  const analogs=preset().channels.some(c=>c.direction==='analog');$('analogCapture').disabled=!ready()||busy||!analogs;$('analogWatch').disabled=!ready()||!analogs||(!analogWatching&&busy);$('analogWatch').textContent=analogWatching?'Stop live readings':'Start live readings';
  for(const c of preset().controls){const button=$('button-'+c.id),state=states.get(c.id);if(!button)continue;const on=!!state?.on,hold=['hold','holdEdges'].includes(c.mode);button.disabled=!ready()||(!on&&payloadErrors.has(c.id));button.classList.toggle('active',on);button.setAttribute('aria-pressed',String(on));button.dataset.hold=String(hold);
   const toolbar=c.placement==='toolbar';
@@ -40,12 +42,13 @@ async function stopAll(reason='Stopped all outputs'){
  if(connected){try{await transport.stop();}catch(e){log('error',e.message);}}
  if(ready())log('output',reason);
 }
-function stopWatch(){analogWatching=false;clearTimeout(analogTimer);analogTimer=null;watching=false;clearTimeout(watchTimer);watchTimer=null;drawState();}
+function stopWatch(){stopI2CLive();analogWatching=false;clearTimeout(analogTimer);analogTimer=null;watching=false;clearTimeout(watchTimer);watchTimer=null;drawState();}
 async function configure(){
+ if(connected&&M.bus(preset())&&!deviceInfo?.i2c)throw Error(`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash firmware 2.1 (see the guide), or pick a preset without an I²C bus.`);
  if(connected){const reply=await transport.command('configure',{channels:preset().channels});if(reply.armed)throw Error('Device failed to disarm during configuration.');}
  armed=false;clearRuntime();drawState();
 }
-async function changePreset(id){stopWatch();await stopAll('Preset changed; all outputs stopped');selectedId=id;currentCapture=null;incoming=null;currentAnalog=null;incomingAnalog=null;persist();render();if(connected)try{await configure();notice('Preset configured. Use any preset control to send a signal, or capture inputs.');}catch(e){notice(e.message,'error');}}
+async function changePreset(id){stopWatch();await stopAll('Preset changed; all outputs stopped');selectedId=id;currentCapture=null;incoming=null;currentAnalog=null;incomingAnalog=null;Object.assign(i2cState,{scan:null,devices:[],raw:[]});persist();render();if(M.bus(preset())&&preset().channels.every(c=>M.BUS_ROLES.includes(c.direction)))selectTab('i2c');if(connected)try{await configure();notice('Preset configured. Use any preset control to send a signal, or capture inputs.');}catch(e){notice(e.message,'error');}}
 function unit(kind){return kind==='pwm'?'µs':kind==='duty'?'%':kind==='dshot'?'value':'level';}
 function summary(s){if(['pwm','duty'].includes(s.kind))return `${num(s.hz)} Hz · ${num(s.value)} ${unit(s.kind)}`;if(s.kind==='uart')return `${s.baud} baud · 8N1 · ${s.data}`;if(s.kind==='dshot')return `DShot${s.rate} · value ${s.value} · checksum`;if(s.kind==='pulse')return `${s.pulses?.length||0} pulse segments · 1 µs steps`;if(s.kind==='highz')return 'High impedance';return `Digital ${s.value?'HIGH':'LOW'} · ${s.duration||1000} µs pulse when sent once`;}
 function buttonTextColor(hex){const rgb=hex.match(/\w\w/g)?.map(v=>parseInt(v,16))||[180,243,207];return rgb[0]*.299+rgb[1]*.587+rgb[2]*.114>150?'#13251C':'#FFFFFF';}
@@ -80,12 +83,13 @@ function renderControl(c,toolbar){
 
 function render(){
  const p=preset();const boardContext={board:p.wiring.board};$('boardName').textContent=p.wiring.board.name;$('boardSummary').textContent=p.wiring.board.appCopy?.summary||'';for(const [id,key]of [['generatorFootnote','generator'],['analogVoltageNotice','analog'],['analogFootnote','analogFootnote'],['instrumentFooter','footer']])$(id).textContent=SignalWiring.template(p.wiring.board.appCopy?.[key]||'',boardContext);$('presetTitle').textContent=p.name;$('presetDescription').textContent=p.description||'';
- $('presets').innerHTML=presets.map(s=>`<button class="preset-item ${s.id===p.id?'active':''}" data-preset="${esc(s.id)}">${esc(s.name)}<small>${s.channels.filter(c=>c.direction==='out').length} OUT / ${s.channels.filter(c=>c.direction==='in').length} IN${s.channels.some(c=>c.direction==='analog')?' / '+s.channels.filter(c=>c.direction==='analog').length+' ADC':''} · ${s.controls.length} controls</small></button>`).join('');
+ $('presets').innerHTML=presets.map(s=>`<button class="preset-item ${s.id===p.id?'active':''}" data-preset="${esc(s.id)}">${esc(s.name)}<small>${s.channels.filter(c=>c.direction==='out').length} OUT / ${s.channels.filter(c=>c.direction==='in').length} IN${s.channels.some(c=>c.direction==='analog')?' / '+s.channels.filter(c=>c.direction==='analog').length+' ADC':''}${M.bus(s)?' / I²C':''} · ${s.controls.length} controls</small></button>`).join('');
  $('presets').querySelectorAll('button').forEach(b=>b.onclick=()=>changePreset(b.dataset.preset));
- $('channelStrip').innerHTML=p.channels.map((c,i)=>`<div class="channel-chip" style="--channel-color:${colors[i]}"><b>CH${i+1}</b><span>${esc(c.name)} <small>· GPIO${c.pin} · ${c.direction==='in'?'IN':c.direction==='analog'?'ADC':'OUT'}</small></span></div>`).join('');
- $('outputCount').textContent=p.channels.filter(c=>c.direction==='out').length;$('inputCount').textContent=p.channels.filter(c=>c.direction==='in').length;$('analogCount').textContent=p.channels.filter(c=>c.direction==='analog').length;
+ $('channelStrip').innerHTML=p.channels.map((c,i)=>`<div class="channel-chip" style="--channel-color:${colors[i]}"><b>CH${i+1}</b><span>${esc(c.name)} <small>· GPIO${c.pin} · ${c.direction==='in'?'IN':c.direction==='analog'?'ADC':c.direction==='out'?'OUT':c.direction.toUpperCase()}</small></span></div>`).join('');
+ $('outputCount').textContent=p.channels.filter(c=>c.direction==='out').length;$('inputCount').textContent=p.channels.filter(c=>c.direction==='in').length;$('analogCount').textContent=p.channels.filter(c=>c.direction==='analog').length;$('i2cCount').textContent=M.bus(p)?'1':'';
  $('toolbarControls').innerHTML=p.controls.filter(c=>c.placement==='toolbar').map(c=>renderControl(c,true)).join('');
- $('controls').innerHTML=p.controls.filter(c=>c.placement!=='toolbar').map(c=>renderControl(c,false)).join('')||`<div class="empty-card"><h3>${p.controls.length?'Your controls live in the toolbar.':'This preset listens to inputs.'}</h3><p>Add controls in Edit preset, or open an input instrument.</p><button id="openAnalyzer" class="primary">${p.channels.some(c=>c.direction==='analog')?'Open analog inputs':'Open logic analyzer'}</button></div>`;
+ const instrument=p.channels.some(c=>c.direction==='analog')?'analog':M.bus(p)&&!p.channels.some(c=>c.direction==='in')?'i2c':'analyzer';
+ $('controls').innerHTML=p.controls.filter(c=>c.placement!=='toolbar').map(c=>renderControl(c,false)).join('')||`<div class="empty-card"><h3>${p.controls.length?'Your controls live in the toolbar.':instrument==='i2c'?'This preset talks to an I²C bus.':'This preset listens to inputs.'}</h3><p>${instrument==='i2c'?'Scan the bus, identify the chip and read it live in the I²C probe.':'Add controls in Edit preset, or open an input instrument.'}</p><button id="openAnalyzer" class="primary">${{analog:'Open analog inputs',i2c:'Open the I²C probe',analyzer:'Open logic analyzer'}[instrument]}</button></div>`;
  for(const c of p.controls){
   const button=$('button-'+c.id);
   if(['hold','holdEdges'].includes(c.mode)){
@@ -101,12 +105,12 @@ function render(){
   }
  }
  bindByteEditors($('generatorPanel'),key=>preset().controls.find(c=>c.id===key).on,(key,error,changed)=>{const c=preset().controls.find(c=>c.id===key);if(error){payloadErrors.set(key,error);drawState();return;}payloadErrors.delete(key);drawState();persist();if(changed&&states.get(key)?.on&&['continuous','hold'].includes(c.mode))scheduleSignal(c);});
- if($('openAnalyzer'))$('openAnalyzer').onclick=()=>selectTab(p.channels.some(c=>c.direction==='analog')?'analog':'analyzer');
+ if($('openAnalyzer'))$('openAnalyzer').onclick=()=>selectTab(instrument);
  const options=p.channels.map((c,i)=>c.direction==='in'?`<option value="${i}">CH${i+1} · ${esc(c.name)}</option>`:'').join('');
  $('trigger').innerHTML='<option value="-1">Immediate</option>'+options;
  for(const id of ['roleA','roleB','roleC'])$(id).innerHTML=(id==='roleC'?'<option value="-1">Not used</option>':'')+options;
  const inputs=p.channels.flatMap((c,i)=>c.direction==='in'?[i]:[]);if(inputs.length>1)$('roleB').value=inputs[1];
- renderCapture();renderAnalog();drawState();
+ renderCapture();renderAnalog();renderI2C();drawState();
 }
 function showError(e){if(e.message==='Cancelled')return;toast(e.message);log('error',e.message);}
 function changeValue(c,value,input,slider){
@@ -189,20 +193,20 @@ function handleDevice(event){
 }
 $('connect').onclick=async()=>{
  if(connecting)return;demo=false;connecting=true;clearRuntime();drawState();
- try{await transport.close();await transport.open();connected=true;connecting=false;await configure();notice('Board ready. Controls send only their configured signals; connecting does not start an idle waveform.');log('connection','Signal Workbench firmware connected at 921600 baud.');}
- catch(e){connected=false;connecting=false;notice(e.message,'error');log('error',e.message);}drawState();
+ try{await transport.close();deviceInfo=await transport.open();connected=true;connecting=false;await configure();notice('Board ready. Controls send only their configured signals; connecting does not start an idle waveform.');log('connection',`${deviceInfo.firmware||'Signal Workbench firmware'} connected at 921600 baud${deviceInfo.i2c?' · I²C probe available':''}.`);}
+ catch(e){connected=false;connecting=false;deviceInfo=null;await transport.close();notice(e.message,'error');log('error',e.message);}renderI2C();drawState();
 };
-$('disconnect').onclick=async()=>{stopWatch();await stopAll('Disconnected; outputs stopped');connected=false;connecting=false;await transport.close();notice('Disconnected.');drawState();};
+$('disconnect').onclick=async()=>{stopWatch();await stopAll('Disconnected; outputs stopped');if(connected&&deviceInfo?.i2c)await transport.command('i2cClose').catch(()=>{});connected=false;connecting=false;deviceInfo=null;await transport.close();notice('Disconnected.');renderI2C();drawState();};
 $('demoButton').onclick=async()=>{
- stopWatch();if(connected){await stopAll('Entered demo; hardware outputs stopped');connected=false;await transport.close();}demo=!demo;armed=false;clearRuntime();notice(demo?'DEMO · All signals, captures, and output actions are simulated. No GPIO is driven.':'Demo closed. Connect your ESP32 to use hardware.',demo?'demo':'');log('connection',demo?'Entered simulated demo.':'Exited demo.');drawState();
+ stopWatch();if(connected){await stopAll('Entered demo; hardware outputs stopped');connected=false;deviceInfo=null;await transport.close();}demo=!demo;armed=false;Object.assign(i2cState,{scan:null,devices:[],raw:[],demoBus:null});clearRuntime();renderI2C();notice(demo?'DEMO · All signals, captures, and output actions are simulated. No GPIO is driven.':'Demo closed. Connect your ESP32 to use hardware.',demo?'demo':'');log('connection',demo?'Entered simulated demo.':'Exited demo.');drawState();
 };
 window.addEventListener('blur',()=>{if(armed)stopAll('Window lost focus; outputs stopped');stopWatch();});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){if(armed)stopAll('Tab hidden; outputs stopped');stopWatch();}});
 window.addEventListener('pagehide',()=>{if(connected)transport.stop().catch(()=>{});});
-function selectTab(name){document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.tab===name)));for(const n of ['generator','analyzer','analog','activity'])$(n+'Panel').hidden=n!==name;if(name==='analyzer')drawWaveform();if(name==='analog')drawAnalog();}
+function selectTab(name){document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.tab===name)));for(const n of ['generator','analyzer','analog','i2c','activity'])$(n+'Panel').hidden=n!==name;if(name==='analyzer')drawWaveform();if(name==='analog')drawAnalog();if(name==='i2c')drawI2CTrace();}
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>selectTab(b.dataset.tab));
 const wiring=SignalWiring.mount({getPreset:preset,dialog:$('wiringDialog'),boardHost:$('wiringBoard'),contentHost:$('wiringCircuit'),channelSelect:$('wiringChannel'),modeSelect:$('wiringMode'),settingsHost:$('wiringSettings'),titleHost:$('wiringPresetTitle')});
-$('wiringButton').onclick=$('topWiringButton').onclick=()=>wiring.open();
+$('wiringButton').onclick=$('topWiringButton').onclick=$('wiringButtonI2C').onclick=()=>wiring.open();
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>$(b.dataset.close).close());
 $('logSearch').oninput=$('logLevel').onchange=renderLog;$('clearLog').onclick=()=>{logs.length=0;$('logCount').textContent='0';renderLog();};$('exportLog').onclick=()=>download('signal-workbench-log.json',JSON.stringify(logs,null,2));
 
@@ -231,9 +235,9 @@ function signalEditor(s,path,title,idle=false){
 function renderEditor(){
  const d=editorDraft;editorByteErrors.clear();
  $('channelEditor').innerHTML=d.channels.map((c,i)=>{
-  const pins=c.direction==='analog'?M.ADC_PINS:c.direction==='out'?M.OUTPUT_PINS:M.INPUT_PINS;
-  let settings=c.direction==='out'?signalEditor(c.idle,`channels.${i}.idle`,'Idle / stop signal',true):c.direction==='analog'?`<div class="analog-channel-fields">${selectField('ADC attenuation',`channels.${i}.attenuation`,c.attenuation??12,Object.entries(M.ADC_RANGES).map(([db,range])=>[db,db+' dB · '+range[0]+'–'+range[1]+' V characterized']))}${field('Scale / divider ratio',`channels.${i}.scale`,c.scale??1,'number','step="any"')}${field('Offset',`channels.${i}.offset`,c.offset??0,'number','step="any"')}${field('Displayed unit',`channels.${i}.unit`,c.unit??'V','text','maxlength="12"')}<p class="help">Displayed = measured volts × scale + offset. Scaling does not protect the pin; use a physical divider. ADC1 is preferred.</p></div>`:'<p class="help">Passive digital probe. No output is driven.</p>';
-  return `<div class="editor-channel">${field('CH'+(i+1)+' · name',`channels.${i}.name`,c.name)}${selectField('Direction',`channels.${i}.direction`,c.direction,[['out','Output'],['in','Digital input'],['analog','Analog input · ADC']])}${selectField('GPIO',`channels.${i}.pin`,c.pin,pins.map(p=>[p,'GPIO'+p+(c.direction==='analog'?' · ADC'+(M.ADC1_PINS.includes(p)?'1':'2'):p>=34?' · input only':'')]))}<div class="idle-fields">${settings}</div><button type="button" class="editor-remove" data-remove-channel="${i}" aria-label="Remove channel ${i+1}">×</button></div>`;
+  const pins=c.direction==='analog'?M.ADC_PINS:c.direction==='in'?M.INPUT_PINS:M.OUTPUT_PINS;
+  let settings=M.BUS_ROLES.includes(c.direction)?'<p class="help">A line of the preset’s I²C bus, driven open-drain by the I²C probe. Set its clock and pull-ups in the I²C probe tab.</p>':c.direction==='out'?signalEditor(c.idle,`channels.${i}.idle`,'Idle / stop signal',true):c.direction==='analog'?`<div class="analog-channel-fields">${selectField('ADC attenuation',`channels.${i}.attenuation`,c.attenuation??12,Object.entries(M.ADC_RANGES).map(([db,range])=>[db,db+' dB · '+range[0]+'–'+range[1]+' V characterized']))}${field('Scale / divider ratio',`channels.${i}.scale`,c.scale??1,'number','step="any"')}${field('Offset',`channels.${i}.offset`,c.offset??0,'number','step="any"')}${field('Displayed unit',`channels.${i}.unit`,c.unit??'V','text','maxlength="12"')}<p class="help">Displayed = measured volts × scale + offset. Scaling does not protect the pin; use a physical divider. ADC1 is preferred.</p></div>`:'<p class="help">Passive digital probe. No output is driven.</p>';
+  return `<div class="editor-channel">${field('CH'+(i+1)+' · name',`channels.${i}.name`,c.name)}${selectField('Role',`channels.${i}.direction`,c.direction,Object.entries(C.defaults.channelRoles))}${selectField('GPIO',`channels.${i}.pin`,c.pin,pins.map(p=>[p,'GPIO'+p+(c.direction==='analog'?' · ADC'+(M.ADC1_PINS.includes(p)?'1':'2'):p>=34?' · input only':'')]))}<div class="idle-fields">${settings}</div><button type="button" class="editor-remove" data-remove-channel="${i}" aria-label="Remove channel ${i+1}">×</button></div>`;
  }).join('');
  const outputs=d.channels.flatMap((c,i)=>c.direction==='out'?[[i,`CH${i+1} · ${c.name}`]]:[]);
  $('controlEditor').innerHTML=d.controls.map((c,i)=>{
@@ -260,7 +264,7 @@ function renderStep(step,path,i,j,outputs){
 function bindEditorField(input){input.onchange=()=>{
  try{const path=input.dataset.field;let value=input.value;if(input.dataset.json)value=JSON.parse(value);else if(input.type==='number'||/\.(pin|channel|rate|value|telemetry|idleLevel|attenuation)$/.test(path))value=Number(value);setPath(editorDraft,path,value);
   if(path.endsWith('.kind')){const parent=path.slice(0,-5),old=getPath(editorDraft,parent),s=M.signal(value,value==='digital'?1:value==='duty'?50:value==='dshot'?0:1500);if(['idle','highz'].includes(value))setPath(editorDraft,parent,{kind:value});else setPath(editorDraft,parent,{...s,...old,kind:value,value:s.value});renderEditor();}
-  else if(path.endsWith('.direction')){const ch=getPath(editorDraft,path.slice(0,-10)),pins=ch.direction==='analog'?M.ADC_PINS:ch.direction==='out'?M.OUTPUT_PINS:M.INPUT_PINS;if(!pins.includes(ch.pin))ch.pin=pins.find(p=>!editorDraft.channels.some(c=>c.pin===p))??pins[0];if(ch.direction==='analog'){ch.attenuation??=12;ch.scale??=1;ch.offset??=0;ch.unit??='V';}renderEditor();}
+  else if(path.endsWith('.direction')){const ch=getPath(editorDraft,path.slice(0,-10)),pins=ch.direction==='analog'?M.ADC_PINS:ch.direction==='in'?M.INPUT_PINS:M.OUTPUT_PINS;if(!pins.includes(ch.pin))ch.pin=pins.find(p=>!editorDraft.channels.some(c=>c.pin===p))??pins[0];if(ch.direction==='analog'){ch.attenuation??=12;ch.scale??=1;ch.offset??=0;ch.unit??='V';}if(M.BUS_ROLES.includes(ch.direction))editorDraft.i2c??={hz:M.I2C.hz,pullups:M.I2C.pullups};renderEditor();}
   else if(path.endsWith('.action')){const parent=path.slice(0,-7),old=getPath(editorDraft,parent);setPath(editorDraft,parent,newStep(value,old.channel??editorDraft.channels.findIndex(c=>c.direction==='out')));renderEditor();}
   else if(/^controls\.\d+\.mode$/.test(path)||path.endsWith('.source')||path.endsWith('.placement'))renderEditor();else refreshJson();$('editorError').textContent='';
  }catch(e){$('editorError').textContent=e.message;}
@@ -295,7 +299,7 @@ function renderCapture(){
 $('history').onchange=()=>{currentCapture=captures.find(c=>c.key===Number($('history').value));cursors=[];$('zoom').value=1;$('pan').value=0;renderCapture();};
 function viewRange(){const duration=currentCapture?.duration||60000,span=duration/Number($('zoom').value),start=(duration-span)*Number($('pan').value)/1000;return{start,end:start+span,span};}
 function drawWaveform(){
- const canvas=$('waveform'),wrap=$('waveformWrap'),cap=currentCapture,inputs=cap?cap.channels.flatMap((c,i)=>(c.direction!=='analog'&&(c.direction==='in'||cap.includeOutputs))?[i]:[]):[],width=wrap.clientWidth||800,height=Math.max(280,inputs.length*62+48),dpr=window.devicePixelRatio||1;
+ const canvas=$('waveform'),wrap=$('waveformWrap'),cap=currentCapture,inputs=cap?cap.channels.flatMap((c,i)=>M.captured(c,cap.includeOutputs)?[i]:[]):[],width=wrap.clientWidth||800,height=Math.max(280,inputs.length*62+48),dpr=window.devicePixelRatio||1;
  canvas.style.height=height+'px';canvas.width=width*dpr;canvas.height=height*dpr;const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.fillStyle='#10161c';ctx.fillRect(0,0,width,height);if(!cap)return;
  const left=120,right=width-20,plot=right-left,{start,end,span}=viewRange();
  ctx.font='10px ui-monospace, monospace';
@@ -325,7 +329,7 @@ function decode(){
 }
 for(const id of ['decoder','roleA','roleB','roleC','decodeBaud','spiMode','decodeFormat','decodeEndian','decodeOffset'])$(id).onchange=decode;
 $('exportCapture').onclick=()=>{if(currentCapture)download('capture-'+currentCapture.key+'.json',JSON.stringify(currentCapture,null,2));};
-$('exportCsv').onclick=()=>{const c=currentCapture;if(!c)return;const header=['time_us',...c.channels.flatMap((ch,i)=>(ch.direction!=='analog'&&(ch.direction==='in'||c.includeOutputs))?['CH'+(i+1)+'_GPIO'+ch.pin]:[])];const masks=[[0,c.initial],...c.edges];const rows=masks.map(([t,v])=>[t,...c.channels.flatMap((ch,i)=>(ch.direction!=='analog'&&(ch.direction==='in'||c.includeOutputs))?[(v>>i)&1]:[])]);download('capture-'+c.key+'.csv',[header,...rows].map(r=>r.join(',')).join('\n'),'text/csv');};
+$('exportCsv').onclick=()=>{const c=currentCapture;if(!c)return;const header=['time_us',...c.channels.flatMap((ch,i)=>M.captured(ch,c.includeOutputs)?['CH'+(i+1)+'_GPIO'+ch.pin]:[])];const masks=[[0,c.initial],...c.edges];const rows=masks.map(([t,v])=>[t,...c.channels.flatMap((ch,i)=>M.captured(ch,c.includeOutputs)?[(v>>i)&1]:[])]);download('capture-'+c.key+'.csv',[header,...rows].map(r=>r.join(',')).join('\n'),'text/csv');};
 $('captureToPreset').onclick=async()=>{
  const cap=currentCapture;if(!cap)return;const ch=Number($('roleA').value),edges=M.channelEdges(cap,ch),{start,end}=viewRange();const selected=edges.filter(e=>e[0]>=start&&e[0]<=end);if(selected.length<2){toast('Zoom to at least two edges on the selected data channel.');return;}
  if(selected.length>127){toast('More than 126 segments. Zoom into a shorter waveform first.');return;}
@@ -371,13 +375,123 @@ persist();render();renderLog();log('connection','Workbench ready. Saved presets 
 
 function updateCaptureRoles(){
  const all=$('captureSources').value==='all',p=preset();
- const triggers=p.channels.flatMap((c,i)=>(c.direction!=='analog'&&(c.direction==='in'||all))?[[i,c]]:[]);
+ const triggers=p.channels.flatMap((c,i)=>M.captured(c,all)?[[i,c]]:[]);
  const triggerValue=$('trigger').value;
  $('trigger').innerHTML='<option value="-1">Immediate</option>'+triggers.map(([i,c])=>`<option value="${i}">CH${i+1} · ${esc(c.name)}</option>`).join('');
  if(triggers.some(([i])=>String(i)===triggerValue))$('trigger').value=triggerValue;
  const channels=currentCapture?.channels||p.channels,monitor=currentCapture?.includeOutputs||all;
- const roles=channels.flatMap((c,i)=>(c.direction!=='analog'&&(c.direction==='in'||monitor))?[[i,c]]:[]),options=roles.map(([i,c])=>`<option value="${i}">CH${i+1} · ${esc(c.name)}</option>`).join('');
+ const roles=channels.flatMap((c,i)=>M.captured(c,monitor)?[[i,c]]:[]),options=roles.map(([i,c])=>`<option value="${i}">CH${i+1} · ${esc(c.name)}</option>`).join('');
  for(const id of ['roleA','roleB','roleC']){const old=$(id).value;$(id).innerHTML=(id==='roleC'?'<option value="-1">Not used</option>':'')+options;if(roles.some(([i])=>String(i)===old)||old==='-1')$(id).value=old;}
  if($('roleA').value===$('roleB').value&&roles.length>1)$('roleB').value=roles[1][0];
 }
 $('captureSources').onchange=()=>{updateCaptureRoles();drawState();};
+
+/* ── I²C probe: scan the preset's bus, identify chips, read magnetometers live, raw transfers ── */
+function i2cXfer(addr,write,read){
+ const bus=M.bus(preset());if(!bus)return Promise.reject(Error('This preset has no I²C bus.'));
+ if(demo)return (i2cState.demoBus??=new I.DemoBus()).xfer(addr,write,read);
+ if(!connected)return Promise.reject(Error('Connect the board first.'));
+ return transport.command('i2cXfer',{sda:bus.sda,scl:bus.scl,pullups:bus.pullups,hz:bus.hz,addr,write:I.toHex(write),read},3000).then(r=>I.fromHex(r.data));
+}
+async function scanI2C(){
+ const bus=M.bus(preset());if(!bus||!ready()||i2cState.busy)return;
+ stopI2CLive();Object.assign(i2cState,{busy:true,scan:null,devices:[]});renderI2C();drawState();
+ try{
+  const result=demo?(i2cState.demoBus??=new I.DemoBus()).scan(bus):await transport.command('i2cScan',{sda:bus.sda,scl:bus.scl,pullups:bus.pullups},10000);
+  i2cState.scan=result;renderI2C();
+  for(const addr of result.found){const device=await I.identify(addr,i2cXfer);if(i2cState.scan!==result)return;i2cState.devices.push(device);renderI2C();}
+  log('i2c',`${demo?'[SIMULATED] ':''}I²C scan on GPIO${bus.sda} / GPIO${bus.scl}: ${i2cState.devices.length?i2cState.devices.map(d=>I.address(d.addr)+(d.name?' '+d.name:'')).join(', '):result.scanned?'nothing answered':'not scanned, a line is low'}`);
+ }catch(e){showError(e);}finally{i2cState.busy=false;renderI2C();drawState();}
+}
+function lineReport(r){
+ const rows=[];
+ for(const line of ['sda','scl']){const name=line.toUpperCase();
+  rows.push(r.idleHigh[line]?['good',`${name} idles high`]:['bad',`${name} reads low with the bus idle: ${r.pullups||r.externalPullups[line]?'the board is unpowered, a wire is shorted, or a chip holds it':'nothing pulls it up. Turn the internal pull-ups on or add 4.7 kΩ to 3V3'}`]);
+  rows.push(r.externalPullups[line]?['good',`${name} has a pull-up on the board`]:['info',`${name} has no pull-up on the board${r.pullups?'; the internal ~45 kΩ one does the work':''}`]);
+ }
+ if(r.timeout)rows.push(['bad','The scan stopped on a bus timeout: a line is held low or a chip stretches the clock too long.']);
+ if(!r.scanned)rows.push(['bad','Not scanned: both lines must idle high first.']);
+ else if(!r.found.length)rows.push(['info','Nothing answered. Check power and GND, swap SDA and SCL, and scan again.']);
+ return rows;
+}
+function renderI2C(){
+ const p=preset(),bus=M.bus(p),r=i2cState.scan;
+ $('i2cBus').textContent=bus?`SDA GPIO${bus.sda} · SCL GPIO${bus.scl}`:'No bus in this preset';
+ $('i2cHz').innerHTML=M.I2C.speeds.map(hz=>`<option value="${hz}" ${bus?.hz===hz?'selected':''}>${hz/1000} kHz${hz===100000?' · standard':hz===400000?' · fast':''}</option>`).join('');$('i2cHz').disabled=!bus;
+ $('i2cPullups').value=String(bus?.pullups??true);$('i2cPullups').disabled=!bus;
+ const compass=presets.find(x=>x.id==='i2c-compass'&&x.id!==p.id);
+ const state=!bus?['error',`This preset has no I²C bus. ${compass?'Open the “'+compass.name+'” preset, or a':'A'}dd one SDA and one SCL channel in Edit preset.`]:demo?['demo','DEMO · a simulated QMC5883L compass turned by hand and a BMP280 barometer. No GPIO is driven.']:connected&&!deviceInfo?.i2c?['error',`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash firmware 2.1 as the guide describes.`]:!ready()?['','Connect the board, or try demo. Then scan: the probe checks both lines, lists every address that answers and identifies each chip from its ID register.']:['','Wire the board as the wiring diagram shows, then scan. Scanning only probes addresses and reads ID registers.'];
+ $('i2cNotice').className='notice '+state[0];$('i2cNotice').textContent=state[1];
+ $('i2cOpenCompass').hidden=!!bus||!compass;
+ $('i2cLines').innerHTML=r?`<div class="scope-head"><span>${r.demo?'SIMULATED · ':''}GPIO${r.sda} SDA · GPIO${r.scl} SCL · internal pull-ups ${r.pullups?'on':'off'} · ${r.found.length} device${r.found.length===1?'':'s'}</span></div><ul class="i2c-checks">${lineReport(r).map(([kind,text])=>`<li class="${kind}">${esc(text)}</li>`).join('')}</ul>`:'';
+ $('i2cLines').hidden=!r;
+ $('i2cDevices').innerHTML=i2cState.devices.map(d=>`<article class="analysis-card i2c-device"><h3>${I.address(d.addr)}</h3><div class="analysis-kind">${esc(d.name?d.name+' · '+d.kind:'Unidentified')}</div><p class="help">${esc(d.evidence)}</p>${d.hints.length?`<p class="help">Often at this address: ${esc(d.hints.join('; '))}</p>`:''}<div class="i2c-device-actions">${d.live?`<button class="primary" data-i2c-live="${d.addr}">${i2cState.live?.device.addr===d.addr?'■ Stop readout':'Live readout'}</button>`:''}<button data-i2c-dump="${d.addr}">Dump registers</button><button class="quiet" data-i2c-use="${d.addr}">Use in raw transfer</button></div></article>`).join('')+(i2cState.busy&&r?'<article class="analysis-card"><div class="analysis-kind">Identifying…</div></article>':'');
+ $('i2cDevices').querySelectorAll('[data-i2c-live]').forEach(b=>b.onclick=()=>{const d=i2cState.devices.find(d=>d.addr===Number(b.dataset.i2cLive));if(i2cState.live?.device===d)stopI2CLive();else startI2CLive(d);});
+ $('i2cDevices').querySelectorAll('[data-i2c-dump]').forEach(b=>b.onclick=()=>dumpI2C(Number(b.dataset.i2cDump)).catch(showError));
+ $('i2cDevices').querySelectorAll('[data-i2c-use]').forEach(b=>b.onclick=()=>{$('i2cRawAddr').value=I.hex2(Number(b.dataset.i2cUse));$('i2cRawWrite').focus();});
+ $('i2cLive').hidden=!i2cState.live;renderI2CLive();renderI2CRaw();
+}
+async function startI2CLive(device){
+ stopI2CLive();const L={device,points:[],track:I.tracker(),last:null,timer:null,started:Date.now(),count:0};i2cState.live=L;renderI2C();
+ try{await I.start(device,i2cXfer);}catch(e){if(i2cState.live===L){stopI2CLive();showError(e);}return;}
+ log('i2c',`${demo?'[SIMULATED] ':''}Live readout: ${device.name} at ${I.address(device.addr)}`);stepI2CLive(L);
+}
+async function stepI2CLive(L){
+ if(i2cState.live!==L)return;
+ try{const s=await I.sample(L.device,i2cXfer);if(i2cState.live!==L)return;s.t=Date.now()-L.started;L.points.push(s);if(L.points.length>300)L.points.shift();if(!s.overflow)L.track.add(s);L.last=s;L.count++;renderI2CLive();}
+ catch(e){if(i2cState.live===L){stopI2CLive();showError(e);}return;}
+ if(i2cState.live===L)L.timer=setTimeout(()=>stepI2CLive(L),M.I2C.liveMs);
+}
+function stopI2CLive(){const L=i2cState.live;if(!L)return;clearTimeout(L.timer);i2cState.live=null;if($('i2cLive'))renderI2C();}
+function fieldVerdict(b){return b<10?'Very weak for Earth’s field: check the chip’s range or wiring.':b<=70?'Plausible for Earth’s field (25–65 µT).':b<=150?'Stronger than Earth’s field: steel, a magnet or a motor is near.':'Far above Earth’s field: a magnet is close, or the reading is saturated.';}
+function renderI2CLive(){
+ const L=i2cState.live;if(!L){return;}
+ const s=L.last,offset=L.track.offset(),f=s?I.field(s):null,fc=s&&offset?I.field(s,offset):null,coverage=L.track.coverage(),rate=L.points.length>1?(L.points.length-1)*1000/(L.points.at(-1).t-L.points[0].t):0;
+ $('i2cLiveTitle').textContent=`${demo?'SIMULATED · ':''}${L.device.name} at ${I.address(L.device.addr)} · ${L.count} readings · ${num(rate,1)} per second`;
+ const cell=(value,label,unit='µT')=>`<div><strong>${Number.isFinite(value)?num(value,1):'—'}${Number.isFinite(value)&&unit?' <small>'+unit+'</small>':''}</strong><small>${label}</small></div>`;
+ $('i2cReadings').innerHTML=s?`<div class="analysis-numbers i2c-numbers">${cell(s.x,'X')}${cell(s.y,'Y')}${cell(s.z,'Z')}${cell(f.magnitude,'|B| FIELD')}${cell(f.angle,'ANGLE IN X–Y','°')}${cell(fc?.angle,'ANGLE · OFFSET REMOVED','°')}</div><p class="help">${esc(fieldVerdict(f.magnitude))}${s.overflow?' · OVERFLOW: the field exceeds the chip’s range':''}${s.ready?'':' · data-ready flag not set yet'}</p><p class="help">${offset?`X–Y hard-iron offset from your turns: X ${num(offset.x,1)}, Y ${num(offset.y,1)} µT (circle radius ${num(offset.radius,1)} µT, fit error ${num(offset.rms,1)} µT)${fc?` · |B| without it ${num(fc.magnitude,1)} µT`:''}.`:`Keep the board flat and turn it slowly through a full circle to measure its X–Y offset: ${coverage} of 12 directions covered so far (10 needed).`} Raw ${esc(s.raw)}</p>`:'<p class="help">Starting the chip…</p>';
+ drawI2CDial(fc?.angle??f?.angle);drawI2CTrace();
+}
+function drawI2CDial(angle){
+ const a=Number.isFinite(angle)?angle*Math.PI/180:null,x=a===null?0:Math.cos(a)*44,y=a===null?0:-Math.sin(a)*44;
+ $('i2cDial').innerHTML=`<svg viewBox="-72 -72 144 144" role="img" aria-label="Field angle ${Number.isFinite(angle)?Math.round(angle)+' degrees':'unknown'}"><circle r="52" class="dial-ring"/><text x="56" y="4" class="dial-label" text-anchor="start">+X</text><text x="0" y="-57" class="dial-label" text-anchor="middle">+Y</text>${[0,90,180,270].map(d=>`<line x1="${Math.cos(d*Math.PI/180)*46}" y1="${-Math.sin(d*Math.PI/180)*46}" x2="${Math.cos(d*Math.PI/180)*52}" y2="${-Math.sin(d*Math.PI/180)*52}" class="dial-tick"/>`).join('')}${a===null?'':`<line x1="0" y1="0" x2="${x}" y2="${y}" class="dial-needle"/><circle cx="${x}" cy="${y}" r="4" class="dial-tip"/>`}<circle r="3" class="dial-hub"/></svg>`;
+}
+function drawI2CTrace(){
+ const canvas=$('i2cTrace'),L=i2cState.live;if(!canvas||canvas.offsetParent===null)return;
+ const width=canvas.parentElement.clientWidth||800,height=220,dpr=window.devicePixelRatio||1;canvas.style.height=height+'px';canvas.width=width*dpr;canvas.height=height*dpr;
+ const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.fillStyle='#10161c';ctx.fillRect(0,0,width,height);ctx.font='11px ui-monospace, monospace';
+ if(!L?.points.length){ctx.fillStyle='#8f9baa';ctx.fillText('X / Y / Z traces appear with the first readings.',25,60);return;}
+ const pts=L.points,left=60,right=width-20,top=20,bottom=height-30,limit=Math.max(20,...pts.flatMap(p=>[Math.abs(p.x),Math.abs(p.y),Math.abs(p.z)]))*1.1,t0=pts[0].t,t1=Math.max(t0+1,pts.at(-1).t);
+ const X=t=>left+(t-t0)/(t1-t0)*(right-left),Y=v=>(top+bottom)/2-v/limit*(bottom-top)/2;
+ ctx.strokeStyle='#2b3642';ctx.beginPath();ctx.moveTo(left,Y(0));ctx.lineTo(right,Y(0));ctx.stroke();ctx.fillStyle='#718293';ctx.fillText('+'+num(limit,0)+' µT',4,top+4);ctx.fillText('0',40,Y(0)+4);ctx.fillText('−'+num(limit,0)+' µT',4,bottom+4);ctx.fillText(num((t1-t0)/1000,1)+' s',right-30,height-8);
+ [['x',colors[0]],['y',colors[1]],['z',colors[2]]].forEach(([k,color],i)=>{ctx.strokeStyle=color;ctx.lineWidth=1.5;ctx.beginPath();pts.forEach((p,j)=>{const x=X(p.t),y=Y(p[k]);if(j)ctx.lineTo(x,y);else ctx.moveTo(x,y);});ctx.stroke();ctx.fillStyle=color;ctx.fillText(k.toUpperCase(),left+10+i*24,height-8);});
+}
+async function dumpI2C(addr){
+ const rows=[];for(const start of [0x00,0x40,0x80,0xC0]){try{rows.push([start,await i2cXfer(addr,[start],64)]);}catch(e){rows.push([start,null,e.message]);}}
+ i2cState.raw.unshift({date:new Date(),addr,dump:rows});i2cState.raw.length=Math.min(i2cState.raw.length,20);renderI2CRaw();
+ log('i2c',`${demo?'[SIMULATED] ':''}Register dump of ${I.address(addr)}`);
+}
+async function rawI2C(){
+ try{
+  const addr=parseInt($('i2cRawAddr').value.replace(/^0x/i,''),16),write=I.fromHex($('i2cRawWrite').value),read=Number($('i2cRawRead').value);
+  if(!Number.isInteger(addr)||addr<3||addr>0x77)throw Error('Address: hex 03–77, for example 1E.');
+  if(write.length>32||!Number.isInteger(read)||read<0||read>64||(!write.length&&!read))throw Error('Write up to 32 bytes and read up to 64, at least one byte in all.');
+  const entry={date:new Date(),addr,write,read};i2cState.raw.unshift(entry);i2cState.raw.length=Math.min(i2cState.raw.length,20);
+  try{entry.data=await i2cXfer(addr,write,read);}catch(e){entry.error=e.message;}
+  renderI2CRaw();log('i2c',`${demo?'[SIMULATED] ':''}I²C ${I.address(addr)} wrote [${I.toHex(write)}] read ${read}: ${entry.error||I.toHex(entry.data)||'ok'}`);
+ }catch(e){showError(e);}
+}
+function renderI2CRaw(){
+ const hexRow=bytes=>bytes.map(I.hex2).join(' ');
+ $('i2cRaw').innerHTML=i2cState.raw.length?i2cState.raw.map(e=>e.dump?`<div class="i2c-raw-entry"><div class="i2c-raw-head"><time>${esc(e.date.toLocaleTimeString())}</time> <strong>${I.address(e.addr)}</strong> · registers 0x00–0xFF</div><div class="decode-table-wrap"><table class="i2c-dump"><thead><tr><th></th>${Array.from({length:16},(_,i)=>`<th>${I.hex2(i)}</th>`).join('')}</tr></thead><tbody>${e.dump.flatMap(([start,bytes,error])=>bytes?Array.from({length:4},(_,row)=>`<tr><th>${I.hex2(start+row*16)}</th>${bytes.slice(row*16,row*16+16).map(b=>`<td>${I.hex2(b)}</td>`).join('')}</tr>`):[`<tr><th>${I.hex2(start)}</th><td colspan="16" class="error-message">${esc(error)}</td></tr>`]).join('')}</tbody></table></div></div>`:`<div class="i2c-raw-entry"><div class="i2c-raw-head"><time>${esc(e.date.toLocaleTimeString())}</time> <strong>${I.address(e.addr)}</strong> · wrote ${e.write.length?hexRow(e.write):'nothing'} · read ${e.read}</div>${e.error?`<p class="error-message">${esc(e.error)}</p>`:e.data?`<code>${e.data.length?esc(hexRow(e.data)):'ACK'}</code>`:'<p class="help">Sending…</p>'}</div>`).join(''):'<div class="decoded-empty">Results of register dumps and raw transfers appear here.</div>';
+}
+$('i2cScan').onclick=scanI2C;
+$('i2cRelease').onclick=async()=>{stopI2CLive();try{await transport.command('i2cClose');log('i2c','I²C pins released (high impedance).');}catch(e){showError(e);}};
+function setBus(change){const p=preset(),bus=M.bus(p);if(!bus)return;p.i2c={hz:bus.hz,pullups:bus.pullups,...change};persist();log('i2c',`I²C bus: ${p.i2c.hz/1000} kHz, internal pull-ups ${p.i2c.pullups?'on':'off'}`);}
+$('i2cHz').onchange=()=>setBus({hz:Number($('i2cHz').value)});
+$('i2cPullups').onchange=()=>setBus({pullups:$('i2cPullups').value==='true'});
+$('i2cOpenCompass').onclick=()=>changePreset('i2c-compass');
+$('i2cStopLive').onclick=stopI2CLive;
+$('i2cResetOffset').onclick=()=>{if(i2cState.live){i2cState.live.track=I.tracker();renderI2CLive();}};
+$('i2cRawSend').onclick=rawI2C;
+new ResizeObserver(drawI2CTrace).observe($('i2cTrace').parentElement);

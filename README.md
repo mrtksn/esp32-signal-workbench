@@ -6,11 +6,18 @@ A browser-based signal generator, logic analyzer and ADC logger for a dedicated 
 
 - Up to eight channels: PWM, digital levels, pulse sequences, UART bytes and DShot generation.
 - Digital capture with waveforms and UART, I²C and SPI decoding; 12-bit ADC readings, plots and exports.
+- An I²C probe: scan a bus, identify chips from their ID registers, read magnetometers live as X/Y/Z, field strength and angle, and send raw register transfers.
 - Editable presets with sliders, buttons, sequences and configuration-driven wiring diagrams, component notes and voltage limits.
 
 ## Use
 
-Open the link above in **desktop Chrome or Edge**, connect the board by USB, then click **Connect ESP32**. **Try demo** works without hardware. The board needs Signal Workbench firmware v2; from an ESP-IDF **v5.3.2** shell, build and flash it with:
+Open the link above in **desktop Chrome or Edge**, connect the board by USB, then click **Connect ESP32**. **Try demo** works without hardware. The board needs Signal Workbench firmware v2; the I²C probe needs 2.1. Every push to `main` builds the firmware and publishes one image, [signal-workbench-esp32.bin](https://mrtksn.github.io/esp32-signal-workbench/firmware/signal-workbench-esp32.bin). Flash it at offset `0x0`, for example with the browser-based [ESP Tool](https://espressif.github.io/esptool-js/) or with:
+
+```sh
+esptool.py --chip esp32 -p PORT write_flash 0x0 signal-workbench-esp32.bin
+```
+
+Or, from an ESP-IDF **v5.3.2** shell, build and flash it yourself:
 
 ```sh
 idf.py -C firmware -p PORT build flash

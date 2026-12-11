@@ -219,6 +219,10 @@
       {
         "id": "analog-adc",
         "marker": "signal-workbench.adcPreset.v1"
+      },
+      {
+        "id": "i2c-compass",
+        "marker": "signal-workbench.seeded.i2c-compass"
       }
     ]
   },
@@ -292,5 +296,23 @@
     "off": {
       "kind": "idle"
     }
+  },
+  "channelRoles": {
+    "in": "Digital input",
+    "out": "Output",
+    "analog": "Analog input · ADC",
+    "sda": "I²C SDA · data",
+    "scl": "I²C SCL · clock"
+  },
+  "i2c": {
+    "hz": 100000,
+    "pullups": true,
+    "speeds": [
+      10000,
+      50000,
+      100000,
+      400000
+    ],
+    "liveMs": 100
   }
 }

@@ -2069,5 +2069,414 @@
         "url": "https://www.nxp.com/docs/en/user-guide/UM10204.pdf"
       }
     ]
+  },
+  {
+    "id": "i2cDevice",
+    "label": "I²C device · 3.3 V sensor board",
+    "title": "I²C sensor on {{params.sda.pinLabel}} / {{params.scl.pinLabel}}",
+    "directions": [
+      "sda",
+      "scl"
+    ],
+    "includeInNew": true,
+    "preferred": true,
+    "viewBox": [
+      0.0,
+      0.0,
+      760.0,
+      380.0
+    ],
+    "elements": [
+      {
+        "tag": "rect",
+        "attrs": {
+          "x": "30",
+          "y": "110",
+          "width": "210",
+          "height": "190",
+          "rx": "9",
+          "class": "circuit-box"
+        }
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "120",
+          "y": "140",
+          "class": "circuit-title",
+          "text-anchor": "middle"
+        },
+        "text": "I²C SENSOR"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "120",
+          "y": "160",
+          "class": "circuit-small",
+          "text-anchor": "middle"
+        },
+        "text": "3.3 V board"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "120",
+          "y": "178",
+          "class": "circuit-small",
+          "text-anchor": "middle"
+        },
+        "text": "compass · IMU · baro"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "228",
+          "y": "174",
+          "class": "",
+          "text-anchor": "end"
+        },
+        "text": "SDA"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "228",
+          "y": "209",
+          "class": "",
+          "text-anchor": "end"
+        },
+        "text": "SCL"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "228",
+          "y": "244",
+          "class": "",
+          "text-anchor": "end"
+        },
+        "text": "VCC"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "228",
+          "y": "279",
+          "class": "",
+          "text-anchor": "end"
+        },
+        "text": "GND"
+      },
+      {
+        "tag": "rect",
+        "attrs": {
+          "x": "520",
+          "y": "110",
+          "width": "210",
+          "height": "190",
+          "rx": "9",
+          "class": "circuit-box"
+        }
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "680",
+          "y": "150",
+          "class": "circuit-title",
+          "text-anchor": "middle"
+        },
+        "text": "ESP32"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "680",
+          "y": "170",
+          "class": "circuit-small",
+          "text-anchor": "middle"
+        },
+        "text": "{{board.name}}"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "532",
+          "y": "174",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "{{params.sda.pinLabel}} · SDA"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "532",
+          "y": "209",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "{{params.scl.pinLabel}} · SCL"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "532",
+          "y": "244",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "3V3"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "532",
+          "y": "279",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "GND"
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "240,170 520,170",
+          "class": "wire signal",
+          "stroke": "#a8edbf"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "240,205 520,205",
+          "class": "wire signal",
+          "stroke": "#a8c5ff"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "240,240 520,240",
+          "class": "wire power",
+          "stroke": "#ffc0ad"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "240,275 520,275",
+          "class": "wire ground",
+          "stroke": "#93a9bd"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "330,60 625,60 625,110",
+          "class": "wire power",
+          "stroke": "#ffc0ad",
+          "stroke-dasharray": "6 4"
+        }
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "633",
+          "y": "100",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "3V3"
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "330,60 330,92",
+          "class": "wire power",
+          "stroke": "#ffc0ad"
+        }
+      },
+      {
+        "tag": "rect",
+        "attrs": {
+          "x": "322",
+          "y": "92",
+          "width": "16",
+          "height": "44",
+          "class": "resistor",
+          "stroke-dasharray": "4 3"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "330,136 330,170",
+          "class": "wire signal",
+          "stroke": "#a8edbf"
+        }
+      },
+      {
+        "tag": "circle",
+        "attrs": {
+          "cx": "330",
+          "cy": "170",
+          "r": "4",
+          "class": "junction signal",
+          "fill": "#a8edbf"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "400,60 400,92",
+          "class": "wire power",
+          "stroke": "#ffc0ad"
+        }
+      },
+      {
+        "tag": "rect",
+        "attrs": {
+          "x": "392",
+          "y": "92",
+          "width": "16",
+          "height": "44",
+          "class": "resistor",
+          "stroke-dasharray": "4 3"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "400,136 400,205",
+          "class": "wire signal",
+          "stroke": "#a8c5ff"
+        }
+      },
+      {
+        "tag": "circle",
+        "attrs": {
+          "cx": "400",
+          "cy": "205",
+          "r": "4",
+          "class": "junction signal",
+          "fill": "#a8c5ff"
+        }
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "312",
+          "y": "118",
+          "class": "",
+          "text-anchor": "end"
+        },
+        "text": "R1"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "418",
+          "y": "118",
+          "class": "",
+          "text-anchor": "start"
+        },
+        "text": "R2"
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "450",
+          "y": "40",
+          "class": "circuit-small",
+          "text-anchor": "middle"
+        },
+        "text": "R1, R2 · 4.7 kΩ · only if the board has no pull-ups"
+      },
+      {
+        "tag": "circle",
+        "attrs": {
+          "cx": "380",
+          "cy": "275",
+          "r": "4",
+          "class": "junction ground",
+          "fill": "#93a9bd"
+        }
+      },
+      {
+        "tag": "polyline",
+        "attrs": {
+          "points": "380,275 380,312",
+          "class": "wire ground",
+          "stroke": "#93a9bd"
+        }
+      },
+      {
+        "tag": "path",
+        "attrs": {
+          "d": "M367 312h26 m-21 6h16 m-12 6h8",
+          "class": "wire ground",
+          "stroke": "#93a9bd"
+        }
+      },
+      {
+        "tag": "text",
+        "attrs": {
+          "x": "380",
+          "y": "356",
+          "class": "circuit-small",
+          "text-anchor": "middle"
+        },
+        "text": "Shared GND · 3.3 V only · salvaged boards: wire colours are not a pinout"
+      }
+    ],
+    "parameters": [
+      {
+        "id": "sda",
+        "label": "SDA channel",
+        "type": "channel",
+        "direction": "sda",
+        "value": 0
+      },
+      {
+        "id": "scl",
+        "label": "SCL channel",
+        "type": "channel",
+        "direction": "scl",
+        "value": 1
+      }
+    ],
+    "calculations": {},
+    "limits": [
+      {
+        "text": "Sensor supply: ESP32 3V3 only · never 5 V or VIN",
+        "severity": "danger"
+      },
+      {
+        "text": "SDA / SCL pull-ups to 3.3 V only",
+        "severity": "warning"
+      },
+      {
+        "text": "Every GPIO: {{board.signal.min}}–{{board.signal.max}} V"
+      }
+    ],
+    "components": [
+      "I²C sensor board with a 3.3 V supply (magnetometers draw well under 10 mA)",
+      "R1, R2: 4.7 kΩ to 3V3, only if the board has no pull-ups. Scan reports whether it has them",
+      "The probe's internal pull-ups (~45 kΩ) are enough for short wires at 100 kHz"
+    ],
+    "notes": [
+      "Connect GND first, then VCC to the ESP32 3V3 pin; leave VIN open.",
+      "Salvaged boards: find GND and VCC with a multimeter before powering. Wire colours are not a pinout, and a reversed supply can destroy the chip.",
+      "Swapped SDA and SCL do no harm: nothing answers. Swap the two wires and scan again.",
+      "Check a compass away from motors, magnets, speakers and steel. A field of 25–65 µT is Earth's; much more means something magnetic is near."
+    ],
+    "sources": [
+      {
+        "title": "I²C-bus specification (UM10204)",
+        "url": "https://www.nxp.com/docs/en/user-guide/UM10204.pdf"
+      }
+    ]
   }
 ]

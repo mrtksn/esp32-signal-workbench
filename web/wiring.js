@@ -7,6 +7,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const number=x=>Number.isFinite(x)?Number(x.toFixed(3)).toLocaleString('en-US',{maximumFractionDigits:3}):String(x);
 const TAGS=new Set(['g','rect','circle','text','polyline','path','line']);
 const ATTRS=new Set(['x','y','x1','y1','x2','y2','width','height','rx','ry','r','cx','cy','points','d','fill','stroke','stroke-width','text-anchor','class','opacity','transform','stroke-dasharray']);
+const ROLES=Object.keys(C.defaults.channelRoles);
 const OPS=new Set(['add','subtract','multiply','divide','min','max','gt','gte','lt','lte','eq','and','or','not','if']);
 const validPath=p=>typeof p==='string'&&/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$/.test(p)&&!p.split('.').some(k=>['__proto__','constructor','prototype'].includes(k));
 function read(obj,path){if(!validPath(path))throw Error('Invalid binding: '+path);for(const key of path.split('.')){if(obj==null||!Object.hasOwn(obj,key))throw Error('Missing binding: '+path);obj=obj[key];}return obj;}
@@ -48,12 +49,12 @@ function validate(w){
  const ids=new Set();
  for(const d of w.diagrams){if(!d||typeof d.id!=='string'||!d.id||ids.has(d.id)||typeof d.title!=='string'||typeof d.label!=='string')throw Error('Diagrams need unique IDs and labels.');ids.add(d.id);
   sources(d.sources);if(d.channels!==undefined&&(!Array.isArray(d.channels)||d.channels.some(v=>!Number.isInteger(v)||v<0)))throw Error('Diagram channels must be channel indices.');
-  if(!Array.isArray(d.directions)||d.directions.some(v=>!['in','out','analog'].includes(v)))throw Error('Choose diagram channel directions.');
+  if(!Array.isArray(d.directions)||d.directions.some(v=>!ROLES.includes(v)))throw Error('Choose diagram channel directions.');
   if(!Array.isArray(d.viewBox)||d.viewBox.length!==4||!d.viewBox.every(Number.isFinite)||d.viewBox[2]<=0||d.viewBox[3]<=0)throw Error('Invalid diagram view box.');validateElements(d.elements);
   const paramIds=new Set();if(!Array.isArray(d.parameters)||d.parameters.length>24)throw Error('At most 24 diagram parameters.');
   for(const p of d.parameters){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(p.id)||!validPath(p.id)||paramIds.has(p.id)||!['number','text','channel'].includes(p.type))throw Error('Invalid diagram parameter.');paramIds.add(p.id);
    if(p.type==='number'&&(!Number.isFinite(p.value)||p.min!==undefined&&!Number.isFinite(p.min)||p.max!==undefined&&!Number.isFinite(p.max)||p.min!==undefined&&p.value<p.min||p.max!==undefined&&p.value>p.max))throw Error('Parameter value is outside its limits: '+p.id);
-   if(p.type==='channel'&&!['in','out','analog'].includes(p.direction))throw Error('Channel parameters need a direction.');
+   if(p.type==='channel'&&!ROLES.includes(p.direction))throw Error('Channel parameters need a direction.');
   }
   if(!d.calculations||Object.keys(d.calculations).length>64)throw Error('Invalid diagram calculations.');for(const [key,value]of Object.entries(d.calculations)){if(!validPath(key)||key.includes('.'))throw Error('Invalid calculation name.');validateExpression(value);}
   if(!Array.isArray(d.limits)||!Array.isArray(d.components)||!Array.isArray(d.notes))throw Error('Diagrams need limits, components and notes arrays.');
@@ -67,7 +68,7 @@ function available(p,ch){return p.wiring.diagrams.filter(d=>d.directions.include
 function defaultDiagram(p,ch){const list=available(p,ch);return list.find(d=>d.id===p.wiring.defaults?.[ch.direction])||list[0];}
 function newWiring(p){
  const diagrams=clone(C.templates.filter(d=>d.includeInNew&&p.channels.some(ch=>d.directions.includes(ch.direction))));
- return {schemaVersion:1,board:clone(C.board),powerTitle:C.board.powerTitle,powerNote:C.board.powerNote,defaults:Object.fromEntries(['in','out','analog'].map(role=>[role,diagrams.find(d=>d.preferred&&d.directions.includes(role))?.id||''])),diagrams};
+ return {schemaVersion:1,board:clone(C.board),powerTitle:C.board.powerTitle,powerNote:C.board.powerNote,defaults:Object.fromEntries(ROLES.map(role=>[role,diagrams.find(d=>d.preferred&&d.directions.includes(role))?.id||''])),diagrams};
 }
 function context(p,index,d,values={}){
  const ch=p.channels[index],b=p.wiring.board,channel={...ch,index,pinLabel:'GPIO'+ch.pin},adcRange=b.adcRanges?.[ch.attenuation],ctx={board:b,channel,adc:{min:adcRange?.[0],max:adcRange?.[1]},params:{},calc:Object.create(null)};
@@ -108,7 +109,7 @@ function mount({getPreset,dialog,boardHost,contentHost,channelSelect,modeSelect,
  }
  function select(){const p=getPreset(),list=available(p,p.channels[selected]);id=defaultDiagram(p,p.channels[selected])?.id||'';values={};modeSelect.innerHTML=list.map(d=>`<option value="${esc(d.id)}">${esc(d.label)}</option>`).join('');modeSelect.value=id;update();}
  channelSelect.onchange=()=>{selected=Number(channelSelect.value);select();};modeSelect.onchange=()=>{id=modeSelect.value;values={};update();};
- return {selection(){return id;},open(){const p=getPreset();validate(p.wiring);selected=0;channelSelect.innerHTML=p.channels.map((c,i)=>`<option value="${i}">CH${i+1} · GPIO${c.pin} · ${esc(c.name)} · ${esc(c.direction)}</option>`).join('');select();dialog.showModal();}};
+ return {selection(){return id;},open(){const p=getPreset();validate(p.wiring);selected=0;channelSelect.innerHTML=p.channels.map((c,i)=>`<option value="${i}">CH${i+1} · GPIO${c.pin} · ${esc(c.name)} · ${esc(C.defaults.channelRoles[c.direction]||c.direction)}</option>`).join('');select();dialog.showModal();}};
 }
-return {validate,validateExpression,available,defaultDiagram,newWiring,expression,context,template,board,circuit,mount};
+return {ROLES,validate,validateExpression,available,defaultDiagram,newWiring,expression,context,template,board,circuit,mount};
 });

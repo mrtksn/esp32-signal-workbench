@@ -1,5 +1,5 @@
 {
-  "revision": "configured-wiring2",
+  "revision": "i2c-probe1",
   "resources": {
     "board": "board.json",
     "defaults": "defaults.json",
@@ -13,6 +13,7 @@
     "model.js",
     "serial.js",
     "wiring-editor.js",
+    "i2c.js",
     "app.js"
   ]
 }

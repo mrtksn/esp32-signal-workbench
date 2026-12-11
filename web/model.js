@@ -9,6 +9,8 @@ const ADC_RANGES=C.board.adcRanges;
 const KINDS=['pwm','duty','digital','pulse','uart','dshot','highz','idle'];
 const B=typeof module==='object'?require('./bytes.js'):globalThis.SignalBytes;
 const PALETTE=C.defaults.palette;
+/* Channel roles: digital in/out, ADC, and the two lines of an I²C bus that the I²C probe drives. */
+const ROLES=Object.keys(C.defaults.channelRoles),BUS_ROLES=['sda','scl'],I2C=C.defaults.i2c;
 const MODES={sequence:'Sequence · signals and delays',stop:'Stop · idle all outputs',continuous:'On/off · repeat while on',edges:'On/off · one signal on each edge',hold:'Hold · repeat until released',holdEdges:'Hold · signal on press and release',once:'Once · one signal per press',alternate:'Alternate · on/off signal each press'};
 const clone=value=>JSON.parse(JSON.stringify(value));
 const uid=()=>globalThis.crypto?.randomUUID?.()||'id-'+Date.now()+'-'+Math.random().toString(16).slice(2);
@@ -27,8 +29,13 @@ function migratePreset(input){
   for(const item of C.defaults.legacy.defaultControls)if(p.controls.length<24&&!p.controls.some(c=>c.mode===item.mode))p.controls.push({...clone(item),id:uid()});
  }
  if(!Object.hasOwn(p,'wiring'))p.wiring=seed?clone(seed.wiring):W.newWiring(p);
+ if(p.channels.some(ch=>BUS_ROLES.includes(ch.direction)))p.i2c={hz:I2C.hz,pullups:I2C.pullups,...p.i2c};
  p.schemaVersion=3;return p;
 }
+/* The preset's I²C bus, or null: one SDA and one SCL channel plus the clock / pull-up settings. */
+function bus(p){const sda=p.channels.find(c=>c.direction==='sda'),scl=p.channels.find(c=>c.direction==='scl');return sda&&scl?{sda:sda.pin,scl:scl.pin,hz:p.i2c?.hz??I2C.hz,pullups:p.i2c?.pullups??I2C.pullups}:null;}
+/* Logic captures hold digital inputs, plus outputs when output readback is on; never ADC or bus lines. */
+const captured=(c,includeOutputs)=>c.direction==='in'||(!!includeOutputs&&c.direction==='out');
 function controlChannels(c){return c.mode==='stop'?[]:c.mode==='sequence'?[...new Set(c.steps.filter(s=>['signal','idle'].includes(s.action)).map(s=>s.channel))]:[c.channel];}
 function resolveStep(c,step){const s=clone(step.signal);if(step.source==='slider')s.value=c.value;return s;}
 function validateSteps(c,p){
@@ -69,13 +76,17 @@ function validatePreset(p){
  if(!Array.isArray(p.channels)||p.channels.length<1||p.channels.length>8)throw Error('Use 1–8 channels per preset.');
  const pins=new Set();
  for(const ch of p.channels){
-  if(!['in','out','analog'].includes(ch.direction))throw Error('Choose input or output for each channel.');
-  if(!Number.isInteger(ch.pin)||!(ch.direction==='out'?OUTPUT_PINS:INPUT_PINS).includes(ch.pin))throw Error('GPIO '+ch.pin+' is reserved or cannot drive an output.');
+  if(!ROLES.includes(ch.direction))throw Error('Choose a role for each channel: '+ROLES.join(', ')+'.');
+  const drives=ch.direction==='out'||BUS_ROLES.includes(ch.direction);
+  if(!Number.isInteger(ch.pin)||!(drives?OUTPUT_PINS:INPUT_PINS).includes(ch.pin))throw Error('GPIO '+ch.pin+' is reserved or cannot drive '+(ch.direction==='out'?'an output':BUS_ROLES.includes(ch.direction)?'an I²C line':'this channel')+'.');
   if(pins.has(Number(ch.pin)))throw Error('Each GPIO can only be assigned once.');pins.add(Number(ch.pin));
   if(typeof ch.name!=='string'||ch.name.length>80)throw Error('Channel names must be under 80 characters.');
   if(ch.direction==='out')validateSignal(ch.idle,true);
   if(ch.direction==='analog'&&(!ADC_PINS.includes(ch.pin)||!Object.hasOwn(ADC_RANGES,ch.attenuation)||!Number.isFinite(ch.scale)||ch.scale===0||!Number.isFinite(ch.offset)||typeof ch.unit!=='string'||ch.unit.length>12))throw Error('Analog inputs need an ADC pin, attenuation, finite scale / offset and a short unit label.');
  }
+ const lines=role=>p.channels.filter(ch=>ch.direction===role).length;
+ if(lines('sda')>1||lines('scl')>1||lines('sda')!==lines('scl'))throw Error('An I²C bus needs exactly one SDA and one SCL channel.');
+ if(lines('sda')&&(!p.i2c||!I2C.speeds.includes(p.i2c.hz)||typeof p.i2c.pullups!=='boolean'))throw Error('The I²C bus needs a clock of '+I2C.speeds.join(', ')+' Hz and a pull-up choice.');
  if(!Array.isArray(p.controls)||p.controls.length>24)throw Error('A preset can have up to 24 controls.');
  const ids=new Set();
  for(const c of p.controls){
@@ -137,12 +148,12 @@ function analyze(cap,ch){
 }
 function demoCapture(p,ms=60,includeOutputs=false){
  const duration=ms*1000;let initial=0;const changes=[];
- p.channels.forEach((c,i)=>{if(c.direction==='analog'||(c.direction!=='in'&&!includeOutputs))return;const period=i%2?2040.816:20000,high=i%2?1500:1000;
+ p.channels.forEach((c,i)=>{if(!captured(c,includeOutputs))return;const period=i%2?2040.816:20000,high=i%2?1500:1000;
   for(let t=500;t<duration;t+=period){changes.push([t,i,1]);if(t+high<duration)changes.push([t+high,i,0]);}});
  changes.sort((a,b)=>a[0]-b[0]);let mask=initial;const edges=[];
  for(const [t,ch,v] of changes){mask=v?mask|(1<<ch):mask&~(1<<ch);if(edges.length&&edges.at(-1)[0]===t)edges.at(-1)[1]=mask;else edges.push([t,mask]);}
  const cap={initial,edges,duration,count:edges.length,sampleUs:.5,full:false,triggered:true,demo:true,includeOutputs,channels:clone(p.channels),date:new Date().toISOString()};
- cap.analysis=p.channels.flatMap((c,i)=>(c.direction!=='analog'&&(c.direction==='in'||includeOutputs))?[analyze(cap,i)]:[]);return cap;
+ cap.analysis=p.channels.flatMap((c,i)=>captured(c,includeOutputs)?[analyze(cap,i)]:[]);return cap;
 }
-return {newPreset,ADC1_PINS,ADC2_PINS,ADC_PINS,ADC_RANGES,PALETTE,migratePreset,stopControl,controlChannels,resolveStep,validateSteps,OUTPUT_PINS,INPUT_PINS,KINDS,MODES,clone,uid,signal,channel,control,defaults,validateSignal,validatePreset,resolveSignal,levelAt,channelEdges,uartDecode,i2cDecode,spiDecode,analyze,demoCapture};
+return {ROLES,BUS_ROLES,I2C,bus,captured,newPreset,ADC1_PINS,ADC2_PINS,ADC_PINS,ADC_RANGES,PALETTE,migratePreset,stopControl,controlChannels,resolveStep,validateSteps,OUTPUT_PINS,INPUT_PINS,KINDS,MODES,clone,uid,signal,channel,control,defaults,validateSignal,validatePreset,resolveSignal,levelAt,channelEdges,uartDecode,i2cDecode,spiDecode,analyze,demoCapture};
 });
