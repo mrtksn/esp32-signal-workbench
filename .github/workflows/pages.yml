@@ -50,17 +50,10 @@ jobs:
           path: firmware/build/signal-workbench-esp32.bin
           if-no-files-found: error
 
-  deploy:
+  pages:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: [checks, firmware]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/configure-pages@v5
@@ -71,6 +64,20 @@ jobs:
       - uses: actions/upload-pages-artifact@v4
         with:
           path: web
+
+  # A job of its own, as in GitHub's Pages starter workflow: deploying from the job that uploaded can
+  # list the run's artifacts before the new one appears.
+  deploy:
+    needs: pages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
