@@ -1,16 +1,17 @@
 'use strict';
-const B=SignalBytes,Q=SignalSequence,M=SignalModel,C=SignalConfig,I=SignalI2C,$=id=>document.getElementById(id),colors=C.board.colors;
+const B=SignalBytes,Q=SignalSequence,M=SignalModel,C=SignalConfig,I=SignalI2C,F=SignalFlash,$=id=>document.getElementById(id),colors=C.board.colors;
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const num=(n,d=2)=>Number.isFinite(n)?n.toLocaleString(undefined,{maximumFractionDigits:d}):'—';
 let presets,selectedId,connected=false,connecting=false,demo=false,armed=false,busy=false,watching=false,watchTimer=null;
 let captures=[],currentCapture=null,incoming=null,sequence=0,runEpoch=0,editorDraft=null;
 let analogCaptures=[],currentAnalog=null,incomingAnalog=null,analogWatching=false,analogTimer=null;
-let deviceInfo=null;const i2cState={busy:false,scan:null,devices:[],live:null,raw:[],demoBus:null};
+let deviceInfo=null;const flash={info:null,base:null,file:null,data:null,inspected:null,error:'',busy:false,log:[]},FW=C.defaults.firmware,kb=n=>Math.round(n/1024).toLocaleString()+' KB';const i2cState={busy:false,scan:null,devices:[],live:null,raw:[],demoBus:null};
 const states=new Map(),logs=[],updates=new Map(),tickets=new Map(),owners=new Map(),runningSequences=new Map(),activeOutputs=new Set(),payloadErrors=new Map(),editorByteErrors=new Map();let enabling=null;let updateTimer=null,toastTimer;
 try{const saved=localStorage.getItem('signal-workbench.presets.v1');presets=saved?JSON.parse(saved):M.defaults();if(!Array.isArray(presets)||!presets.length)throw Error('No presets');presets=presets.map(M.migratePreset);presets.forEach(M.validatePreset);selectedId=localStorage.getItem('signal-workbench.selected')||presets[0].id;}catch{presets=M.defaults();selectedId=presets[0].id;}
 try{for(const {id,marker}of C.defaults.legacy.seedPresets){if(!localStorage.getItem(marker)){if(!presets.some(p=>p.id===id))presets.push(M.defaults().find(p=>p.id===id));localStorage.setItem(marker,'1');}}}catch{}
 const preset=()=>presets.find(p=>p.id===selectedId)||presets[0];
-const ready=()=>connected||demo;
+/* configError: connected, but the selected preset could not be configured, so no instrument may act on the board. */
+let configError='';const ready=()=>(connected&&!configError)||demo;
 function toast(message){$('toast').textContent=message;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,5000);}
 function notice(message,type=''){$('notice').textContent=message;$('notice').className='notice '+type;}
 function log(level,message){logs.push({date:new Date().toISOString(),level,message});if(logs.length>500)logs.shift();$('logCount').textContent=logs.length;renderLog();}
@@ -19,9 +20,11 @@ function persist(){try{localStorage.setItem('signal-workbench.presets.v1',JSON.s
 function download(name,data,type='application/json'){const url=URL.createObjectURL(new Blob([data],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 const transport=new SignalTransport(handleDevice,error=>{connected=false;connecting=false;armed=false;deviceInfo=null;clearRuntime();stopWatch();incoming=null;busy=false;notice(error.message+' Outputs return to their configured idle state when the device lease expires.','error');log('error',error.message);drawState();});
 function drawState(){
- $('connectionState').textContent=demo?'Demo · simulated':connected?'Connected':connecting?'Connecting…':'Disconnected';$('connectionState').className='badge '+(demo?'demo':connected?'connected':'');
+ const boardVersion=F.version(deviceInfo?.firmware),update=connected&&flash.info&&F.newer(flash.info.firmware,deviceInfo?.firmware);
+ $('connectionState').textContent=demo?'Demo · simulated':connected?'Connected'+(boardVersion?' · v'+boardVersion:''):connecting?'Connecting…':flash.busy?'Flashing…':'Disconnected';$('connectionState').className='badge '+(demo?'demo':connected?'connected':'');$('connectionState').title=connected?deviceInfo?.firmware||'':'';
+ $('flashButton').disabled=demo||connecting||!navigator.serial;$('flashButton').classList.toggle('update',!!update);$('flashButton').title=!navigator.serial?'Needs Chrome or Edge':demo?'Leave the demo to flash':update?`v${flash.info.version} available`:'Flash firmware';
  $('connect').disabled=connecting||connected;$('connect').hidden=connected;$('disconnect').hidden=!connected&&!connecting;$('demoButton').textContent=demo?'Exit demo':'Try demo';$('demoButton').disabled=connecting;
- $('outputState').textContent=activeOutputs.size?activeOutputs.size+' output'+(activeOutputs.size===1?'':'s')+' active':ready()?'Ready':'Offline';$('outputState').className='badge '+(activeOutputs.size?'armed':'');
+ $('outputState').textContent=activeOutputs.size?activeOutputs.size+' output'+(activeOutputs.size===1?'':'s')+' active':ready()?'Ready':connected&&configError?'Not configured':'Offline';$('outputState').className='badge '+(activeOutputs.size?'armed':'');
  const inputs=preset().channels.some(c=>M.captured(c,$('captureSources').value==='all'));$('capture').disabled=!ready()||busy||!inputs;$('watch').disabled=!ready()||!inputs||(!watching&&busy);$('watch').textContent=watching?'■ Stop live view':'Start live view';
  $('capture').textContent=busy?'Capturing…':'● Capture once';
  const bus=M.bus(preset()),i2cReady=ready()&&!!bus&&(demo||!!deviceInfo?.i2c);$('i2cScan').disabled=!i2cReady||i2cState.busy;$('i2cScan').textContent=i2cState.busy?'Scanning…':'Scan bus';$('i2cRelease').disabled=!connected||!bus||i2cState.busy;$('i2cRawSend').disabled=!i2cReady;
@@ -44,8 +47,10 @@ async function stopAll(reason='Stopped all outputs'){
 }
 function stopWatch(){stopI2CLive();analogWatching=false;clearTimeout(analogTimer);analogTimer=null;watching=false;clearTimeout(watchTimer);watchTimer=null;drawState();}
 async function configure(){
- if(connected&&M.bus(preset())&&!deviceInfo?.i2c)throw Error(`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash firmware 2.1 (see the guide), or pick a preset without an I²C bus.`);
- if(connected){const reply=await transport.command('configure',{channels:preset().channels});if(reply.armed)throw Error('Device failed to disarm during configuration.');}
+ if(connected&&M.bus(preset())&&!deviceInfo?.i2c){configError='firmware';drawState();throw Error(`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash v2.1 with Flash (top right), or pick a preset without an I²C bus.`);}
+ configError='';
+ try{if(connected){const reply=await transport.command('configure',{channels:preset().channels});if(reply.armed)throw Error('Device failed to disarm during configuration.');}}
+ catch(e){configError=e.message;drawState();throw e;}
  armed=false;clearRuntime();drawState();
 }
 async function changePreset(id){stopWatch();await stopAll('Preset changed; all outputs stopped');selectedId=id;currentCapture=null;incoming=null;currentAnalog=null;incomingAnalog=null;Object.assign(i2cState,{scan:null,devices:[],raw:[]});persist();render();if(M.bus(preset())&&preset().channels.every(c=>M.BUS_ROLES.includes(c.direction)))selectTab('i2c');if(connected)try{await configure();notice('Preset configured. Use any preset control to send a signal, or capture inputs.');}catch(e){notice(e.message,'error');}}
@@ -191,11 +196,13 @@ function handleDevice(event){
  else if(event.type==='edges'&&incoming?.id===event.id)incoming.edges.push(...event.edges);
  else if(event.type==='captureEnd'&&incoming?.id===event.id){const cap=incoming;incoming=null;if(cap.count!==cap.edges.length){showError(Error('Incomplete capture; edge count does not match.'));return;}finishCapture(cap);}
 }
-$('connect').onclick=async()=>{
- if(connecting)return;demo=false;connecting=true;clearRuntime();drawState();
- try{await transport.close();deviceInfo=await transport.open();connected=true;connecting=false;await configure();notice('Board ready. Controls send only their configured signals; connecting does not start an idle waveform.');log('connection',`${deviceInfo.firmware||'Signal Workbench firmware'} connected at 921600 baud${deviceInfo.i2c?' · I²C probe available':''}.`);}
- catch(e){connected=false;connecting=false;deviceInfo=null;await transport.close();notice(e.message,'error');log('error',e.message);}renderI2C();drawState();
-};
+$('connect').onclick=()=>connectBoard();
+async function connectBoard(port){
+ if(connecting||flash.busy)return;demo=false;connecting=true;clearRuntime();drawState();
+ try{await transport.close();deviceInfo=await transport.open(port);connected=true;connecting=false;configError='';log('connection',`${deviceInfo.firmware||'Signal Workbench firmware'} connected at 921600 baud${deviceInfo.i2c?' · I²C probe available':''}.`);
+  try{await configure();notice('Board ready. Controls send only their configured signals; connecting does not start an idle waveform.');}catch(e){notice(e.message,'error');log('error',e.message);}}
+ catch(e){connected=false;connecting=false;deviceInfo=null;await transport.close();notice(e.message+' New board or other firmware? Use Flash.','error');log('error',e.message);}renderI2C();renderFlash();drawState();
+}
 $('disconnect').onclick=async()=>{stopWatch();await stopAll('Disconnected; outputs stopped');if(connected&&deviceInfo?.i2c)await transport.command('i2cClose').catch(()=>{});connected=false;connecting=false;deviceInfo=null;await transport.close();notice('Disconnected.');renderI2C();drawState();};
 $('demoButton').onclick=async()=>{
  stopWatch();if(connected){await stopAll('Entered demo; hardware outputs stopped');connected=false;deviceInfo=null;await transport.close();}demo=!demo;armed=false;Object.assign(i2cState,{scan:null,devices:[],raw:[],demoBus:null});clearRuntime();renderI2C();notice(demo?'DEMO · All signals, captures, and output actions are simulated. No GPIO is driven.':'Demo closed. Connect your ESP32 to use hardware.',demo?'demo':'');log('connection',demo?'Entered simulated demo.':'Exited demo.');drawState();
@@ -420,7 +427,7 @@ function renderI2C(){
  $('i2cHz').innerHTML=M.I2C.speeds.map(hz=>`<option value="${hz}" ${bus?.hz===hz?'selected':''}>${hz/1000} kHz${hz===100000?' · standard':hz===400000?' · fast':''}</option>`).join('');$('i2cHz').disabled=!bus;
  $('i2cPullups').value=String(bus?.pullups??true);$('i2cPullups').disabled=!bus;
  const compass=presets.find(x=>x.id==='i2c-compass'&&x.id!==p.id);
- const state=!bus?['error',`This preset has no I²C bus. ${compass?'Open the “'+compass.name+'” preset, or a':'A'}dd one SDA and one SCL channel in Edit preset.`]:demo?['demo','DEMO · a simulated QMC5883L compass turned by hand and a BMP280 barometer. No GPIO is driven.']:connected&&!deviceInfo?.i2c?['error',`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash firmware 2.1 as the guide describes.`]:!ready()?['','Connect the board, or try demo. Then scan: the probe checks both lines, lists every address that answers and identifies each chip from its ID register.']:['','Wire the board as the wiring diagram shows, then scan. Scanning only probes addresses and reads ID registers.'];
+ const state=!bus?['error',`This preset has no I²C bus. ${compass?'Open the “'+compass.name+'” preset, or a':'A'}dd one SDA and one SCL channel in Edit preset.`]:demo?['demo','DEMO · a simulated QMC5883L compass turned by hand and a BMP280 barometer. No GPIO is driven.']:connected&&!deviceInfo?.i2c?['error',`This board runs ${deviceInfo?.firmware||'firmware'} without the I²C probe. Flash v2.1 with Flash (top right).`]:!ready()?['','Connect the board, or try demo. Then scan: the probe checks both lines, lists every address that answers and identifies each chip from its ID register.']:['','Wire the board as the wiring diagram shows, then scan. Scanning only probes addresses and reads ID registers.'];
  $('i2cNotice').className='notice '+state[0];$('i2cNotice').textContent=state[1];
  $('i2cOpenCompass').hidden=!!bus||!compass;
  $('i2cLines').innerHTML=r?`<div class="scope-head"><span>${r.demo?'SIMULATED · ':''}GPIO${r.sda} SDA · GPIO${r.scl} SCL · internal pull-ups ${r.pullups?'on':'off'} · ${r.found.length} device${r.found.length===1?'':'s'}</span></div><ul class="i2c-checks">${lineReport(r).map(([kind,text])=>`<li class="${kind}">${esc(text)}</li>`).join('')}</ul>`:'';
@@ -495,3 +502,74 @@ $('i2cStopLive').onclick=stopI2CLive;
 $('i2cResetOffset').onclick=()=>{if(i2cState.live){i2cState.live.track=I.tracker();renderI2CLive();}};
 $('i2cRawSend').onclick=rawI2C;
 new ResizeObserver(drawI2CTrace).observe($('i2cTrace').parentElement);
+
+/* ── Flash: our published firmware or a .bin from this computer, written with esptool-js ── */
+async function loadFirmwareInfo(){
+ for(const base of FW.sources){try{const r=await fetch(base+FW.info,{cache:'no-cache'});if(!r.ok)continue;const info=await r.json();if(info.file&&info.sha256){flash.info=info;flash.base=base;break;}}catch{}}
+ renderFlash();drawState();
+}
+function loadEsptool(){
+ if(window.esptool)return Promise.resolve(window.esptool);
+ return new Promise((resolve,reject)=>{const s=document.createElement('script');s.src='vendor/esptool.js?'+(document.querySelector('script[src*="flash.js?"]')?.src.split('?')[1]||'');s.onload=()=>window.esptool?resolve(window.esptool):reject(Error('The flasher did not load.'));s.onerror=()=>reject(Error('The flasher (vendor/esptool.js) did not load.'));document.head.append(s);});
+}
+const flashSource=()=>$('flashSourceFile').checked?'file':'ours';
+function flashStatus(text,kind=''){$('flashStatus').hidden=!text;$('flashStatus').textContent=text;$('flashStatus').className='notice '+kind;}
+function flashLog(line){flash.log.push(line);if(flash.log.length>400)flash.log.shift();$('flashLog').textContent=flash.log.join('\n');}
+function renderFlash(){
+ const i=flash.info,board=connected?deviceInfo?.firmware:null;
+ $('flashOurs').textContent=i?`v${i.version} · ${kb(i.size)} · ${i.built} · ${i.commit}${board?F.newer(i.firmware,board)?' · newer than the board':F.version(board)===i.version?' · on the board':'':''}`:'Not available here';
+ $('flashSourceOurs').disabled=!i;if(!i&&!flash.busy)$('flashSourceFile').checked=true;
+ const f=flash.inspected;$('flashFileInfo').textContent=flash.error||(f?`${flash.file.name} · ${F.label(f)} · ${f.chip.name} · ${kb(f.size)}`:'A .bin from this computer');$('flashFileInfo').className=flash.error?'error-message':'';
+ $('flashOffset').disabled=flashSource()!=='file'||flash.busy;if(flashSource()==='ours')$('flashOffset').value='0x0';
+ $('flashStart').disabled=flash.busy||!navigator.serial||(flashSource()==='ours'?!i:!flash.inspected);$('flashStart').textContent=flash.busy?'Flashing…':'Flash';
+ $('flashClose').disabled=flash.busy;['flashSourceOurs','flashSourceFile','flashFile','flashErase'].forEach(id=>{if(flash.busy)$(id).disabled=true;else if(id!=='flashSourceOurs')$(id).disabled=false;});
+}
+async function flashImage(){
+ let data,info,offset,about;
+ if(flashSource()==='ours'){
+  const i=flash.info;flashStatus('Downloading v'+i.version+'…');
+  const r=await fetch(flash.base+i.file,{cache:'no-cache'});if(!r.ok)throw Error('Download failed ('+r.status+').');
+  data=new Uint8Array(await r.arrayBuffer());if(data.length!==i.size||await F.sha256hex(data)!==i.sha256)throw Error('The download arrived damaged (checksum). Try again.');
+  info=F.inspect(data,'The firmware');offset=0;about='Signal Workbench v'+i.version;
+ }else{data=flash.data;info=flash.inspected;offset=F.offset($('flashOffset').value);about=flash.file.name;}
+ if(offset+data.length>FW.maxBytes)throw Error('It does not fit in 16 MB of flash at '+F.hex(offset)+'.');
+ return {data,info,offset,about,ours:flashSource()==='ours'};
+}
+async function runFlash(){
+ if(flash.busy)return;flash.log=[];$('flashLog').textContent='';$('flashProgress').hidden=true;
+ let image,E;try{image=await flashImage();E=await loadEsptool();}catch(e){flashStatus(e.message,'error');return;}
+ let port=transport.port||transport.lastPort;
+ if(connected||connecting||transport.active){stopWatch();await stopAll('Flashing; outputs stopped');if(connected&&deviceInfo?.i2c)await transport.command('i2cClose').catch(()=>{});}
+ await transport.close();connected=false;connecting=false;armed=false;deviceInfo=null;clearRuntime();
+ try{port??=await navigator.serial.requestPort();}catch{flashStatus('No port picked.');renderI2C();drawState();return;}
+ flash.busy=true;renderFlash();renderI2C();drawState();$('flashProgress').hidden=false;$('flashProgress').value=0;
+ const term={clean(){},writeLine:flashLog,write:flashLog};let link=null,written=false;
+ try{
+  link=new E.Transport(port,false);const loader=new E.ESPLoader({transport:link,baudrate:FW.baud,terminal:term});
+  flashStatus('Connecting… the board restarts into its bootloader');await loader.main();
+  const chip=loader.chip;if(chip.IMAGE_CHIP_ID!==image.info.chip.id)throw Error(`This board is an ${chip.CHIP_NAME}; the image is for ${image.info.chip.name}. Nothing was written.`);
+  const erase=$('flashErase').checked;flashStatus(`${erase?'Erasing, then writing':'Writing'} ${image.about} at ${F.hex(image.offset)}…`);
+  await loader.writeFlash({fileArray:[{data:image.data,address:image.offset}],flashMode:'keep',flashFreq:'keep',flashSize:'keep',eraseAll:erase,compress:true,
+   calculateMD5Hash:img=>F.md5hex(img instanceof Uint8Array?img:Uint8Array.from(img,c=>c.charCodeAt(0))),reportProgress:(_,done,size)=>{$('flashProgress').value=done/size;}});
+  written=true;$('flashProgress').value=1;await loader.after('hard_reset');
+  log('connection',`Flashed ${image.about} at ${F.hex(image.offset)} on the ${chip.CHIP_NAME}; written flash matches (MD5).`);
+ }catch(e){
+  const m=String(e?.message||e).trim().replace(/([^.!?])$/,'$1.');flashLog('error: '+m);
+  flashStatus((written?'Written and checked, but the restart failed: ':'Not flashed: ')+m+(/timed? ?out|Failed to connect|sync|wrong boot mode/i.test(m)?' Hold BOOT while it connects, try another cable, or close other serial apps.':''),'error');
+ }finally{try{await link?.disconnect();}catch{}flash.busy=false;renderFlash();drawState();}
+ if(!written)return;
+ const workbench=image.ours||image.info.app?.project===FW.project;
+ if(!workbench){flashStatus('Flashed and checked. The board restarted on the new firmware.','good');return;}
+ flashStatus('Flashed and checked. Reconnecting…','good');await new Promise(r=>setTimeout(r,1500));await connectBoard(port);
+ flashStatus(connected?`Flashed and checked. Connected · v${F.version(deviceInfo.firmware)}.`:'Flashed and checked, but it did not reconnect. Press Connect ESP32.',connected?'good':'error');
+}
+$('flashButton').onclick=()=>{flashStatus('');renderFlash();$('flashDialog').showModal();};
+$('flashDialog').addEventListener('cancel',e=>{if(flash.busy)e.preventDefault();});
+$('flashSourceOurs').onchange=$('flashSourceFile').onchange=renderFlash;
+$('flashFile').onchange=async()=>{
+ const f=$('flashFile').files[0];Object.assign(flash,{file:f||null,data:null,inspected:null,error:''});
+ if(f){$('flashSourceFile').checked=true;try{if(f.size>FW.maxBytes)throw Error(f.name+' is larger than 16 MB');const data=new Uint8Array(await f.arrayBuffer());flash.inspected=F.inspect(data,f.name);flash.data=data;$('flashOffset').value=F.hex(flash.inspected.offset);}catch(e){flash.error=e.message;}}
+ renderFlash();
+};
+$('flashStart').onclick=runFlash;
+loadFirmwareInfo();

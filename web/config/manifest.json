@@ -1,5 +1,5 @@
 {
-  "revision": "i2c-probe1",
+  "revision": "flash1",
   "resources": {
     "board": "board.json",
     "defaults": "defaults.json",
@@ -14,6 +14,7 @@
     "serial.js",
     "wiring-editor.js",
     "i2c.js",
+    "flash.js",
     "app.js"
   ]
 }

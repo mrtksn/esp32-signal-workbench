@@ -11,7 +11,7 @@ A browser-based signal generator, logic analyzer and ADC logger for a dedicated 
 
 ## Use
 
-Open the link above in **desktop Chrome or Edge**, connect the board by USB, then click **Connect ESP32**. **Try demo** works without hardware. The board needs Signal Workbench firmware v2; the I²C probe needs 2.1. Every push to `main` builds the firmware and publishes one image, [signal-workbench-esp32.bin](https://mrtksn.github.io/esp32-signal-workbench/firmware/signal-workbench-esp32.bin). Flash it at offset `0x0`, for example with the browser-based [ESP Tool](https://espressif.github.io/esptool-js/) or with:
+Open the link above in **desktop Chrome or Edge**, connect the board by USB, then click **Connect ESP32**. **Try demo** works without hardware. The board needs Signal Workbench firmware v2; the I²C probe needs 2.1. **Flash** (top right) writes it from the page: the published build, or any `.bin` from your computer. The badge shows the connected board's version, and a dot on Flash means a newer build is published. Every push to `main` builds the firmware and publishes one image, [signal-workbench-esp32.bin](https://mrtksn.github.io/esp32-signal-workbench/firmware/signal-workbench-esp32.bin), which you can also flash at offset `0x0` with:
 
 ```sh
 esptool.py --chip esp32 -p PORT write_flash 0x0 signal-workbench-esp32.bin

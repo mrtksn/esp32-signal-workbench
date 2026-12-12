@@ -72,6 +72,17 @@ Every preset owns its board drawing, diagram elements, limits, component notes, 
 
 The editor exposes ordinary text fields and advanced JSON for drawings/calculations. Bindings can reference `channel`, `board`, `adc`, `params` and `calc`. Expressions use declarative arrays, for example `["divide", {"ref":"params.sourceV"}, {"ref":"calc.ratio"}]`. Scripts, event attributes and external drawing resources are rejected. Missing references, invalid numeric values, division by zero and cyclic calculations report errors. Preview parameter edits in the wiring view are temporary; edit parameter defaults to save them.
 
+## Flash
+
+**Flash** (top right) writes firmware over the same USB port, with esptool-js in the page (`web/vendor/esptool.js`, Apache 2.0). Pick one:
+
+- **Signal Workbench:** the build CI published from `main`, with its version, size, date and commit. The download must match the published SHA-256. It is a merged image written at 0x0.
+- **File:** any `.bin`. The page reads its header: a merged image (partition table at 0x8000) goes to 0x0, an app image to 0x10000, another image (a bootloader) to 0x1000 on the ESP32. The app's project name and version are shown, and the offset can be changed.
+
+The image must be for the chip on the port: a file for another chip writes nothing. esptool-js checks the written flash with MD5 and restarts the board. A Signal Workbench image then reconnects by itself. **Erase all flash first** also clears what other firmware saved. If connecting hangs, hold BOOT while it starts.
+
+The badge shows the connected firmware's version (`Connected · v2.1`), and a dot on Flash means a newer build is published. A board that answers but can't run the selected preset (older firmware without the I²C probe) stays connected but unconfigured, and no instrument acts on it until a preset configures.
+
 ## Firmware and tests
 
 CI builds the firmware with ESP-IDF v5.3.2 on every push and publishes one merged image at `firmware/signal-workbench-esp32.bin` on the site; flash it at offset 0x0 (`esptool.py --chip esp32 -p PORT write_flash 0x0 signal-workbench-esp32.bin`). To build locally, install/export ESP-IDF v5.3.2 and run `idf.py -C firmware -p PORT build flash`. This repository includes the analysis core alongside the firmware, with no dependency on another checkout. Third-party SDK components retain their upstream licenses.

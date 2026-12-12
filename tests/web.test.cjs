@@ -222,3 +222,20 @@ test('transport resolves I²C scan and transfer replies and rejects bus errors',
   assert.equal((await run).type,type);}
  const failing=t.command('i2cXfer',{addr:0x1E});await new Promise(r=>setImmediate(r));reply({type:'error',id:sent.at(-1).id,message:'No acknowledge from 0x1E (address)'});await assert.rejects(failing,/No acknowledge/);
 });
+
+const F=require('../web/flash.js');
+function espImage({chip=0,app=null,length=4096}={}){const b=new Uint8Array(length);b[0]=0xE9;b[12]=chip;if(app){b.set([0x32,0x54,0xCD,0xAB],32);const put=(o,t)=>b.set(new TextEncoder().encode(t),32+o);put(16,app.version);put(48,app.project);put(112,'v5.3.2');}return b;}
+test('flash images: merged images go to 0x0, apps to 0x10000, bootloaders by chip; versions come from the app header',()=>{
+ const merged=new Uint8Array(0x10000+4096).fill(0xFF);merged.set(espImage({length:0x7000}),0x1000);merged.set([0xAA,0x50],0x8000);merged.set(espImage({app:{version:'2.1',project:'signal_workbench'}}),0x10000);
+ const m=F.inspect(merged);assert.equal(m.kind,'merged');assert.equal(m.offset,0);assert.equal(m.chip.name,'ESP32');assert.equal(F.label(m),'signal_workbench 2.1');
+ const app=F.inspect(espImage({chip:9,app:{version:'1.0',project:'other'}}));assert.equal(app.kind,'app');assert.equal(app.offset,0x10000);assert.equal(app.chip.name,'ESP32-S3');
+ assert.equal(F.inspect(espImage()).offset,0x1000);assert.equal(F.inspect(espImage({chip:5})).offset,0);
+ assert.throws(()=>F.inspect(new Uint8Array(100),'x.bin'),/x.bin is not an ESP firmware image/);
+ assert.equal(F.offset('0x10000'),0x10000);assert.equal(F.offset('4096'),4096);assert.throws(()=>F.offset('0x10'),/multiple of 0x1000/);
+ assert.equal(F.version('signal-workbench/2.1'),'2.1');assert.equal(F.newer('signal-workbench/2.1','signal-workbench/2'),true);assert.equal(F.newer('signal-workbench/2','signal-workbench/2.1'),false);assert.equal(F.newer('a/2.10','a/2.9'),true);assert.equal(F.newer('a/2.1',undefined),false);
+ assert.equal(F.md5hex(new TextEncoder().encode('abc')),'900150983cd24fb0d6963f7d28e17f72');assert.equal(F.md5hex(new Uint8Array(0)),'d41d8cd98f00b204e9800998ecf8427e');
+});
+test('the firmware version string and the image version agree',()=>{
+ const fs=require('node:fs'),c=fs.readFileSync(__dirname+'/../firmware/main/signalbench.c','utf8').match(/#define FIRMWARE "signal-workbench\/([^"]+)"/)[1],cmake=fs.readFileSync(__dirname+'/../firmware/CMakeLists.txt','utf8').match(/set\(PROJECT_VER "([^"]+)"\)/)[1];
+ assert.equal(c,cmake);
+});

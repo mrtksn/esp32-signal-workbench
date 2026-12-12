@@ -2,9 +2,10 @@
 'use strict';
 class Transport{
  constructor(onEvent,onLost){this.onEvent=onEvent;this.onLost=onLost;this.pending=new Map();this.nextId=1;this.epoch=0;this.queue=Promise.resolve();this.active=false;this.ready=false;this.closing=false;}
- async open(){
+ /* port: reuse one already picked (after flashing); otherwise the browser asks. lastPort outlives close(). */
+ async open(port){
   if(!navigator.serial)throw Error('Open this page in Chrome or Edge: Web Serial is required.');
-  this.port=await navigator.serial.requestPort();await this.port.open({baudRate:921600});
+  this.port=port||await navigator.serial.requestPort();this.lastPort=this.port;await this.port.open({baudRate:921600});
   this.writer=this.port.writable.getWriter();this.reader=this.port.readable.getReader();this.active=true;this.closing=false;this.queue=Promise.resolve();this.readLoop();
   try{let hello,lastError;for(let attempt=0;attempt<4;attempt++){try{hello=await this.command('hello',{},1500);break;}catch(error){lastError=error;if(!this.active)throw error;}}if(!hello)throw lastError;if(hello.protocol!==2)throw Error('This UI needs Signal Workbench firmware v2.');this.ready=true;this.heartbeat=setInterval(()=>this.write({cmd:'ping'}).catch(()=>{}),180);return hello;}
   catch(error){await this.close();throw Error('Signal Workbench firmware did not respond. '+error.message);}

@@ -44,10 +44,14 @@ jobs:
         run: |
           . "$IDF_PATH/export.sh"
           esptool.py --chip esp32 merge_bin -o signal-workbench-esp32.bin @flash_args
+      - name: Describe it for the Flash dialog
+        run: python3 tools/firmware_info.py firmware/build/signal-workbench-esp32.bin firmware/main/signalbench.c "$GITHUB_SHA" firmware/build/signal-workbench-esp32.json
       - uses: actions/upload-artifact@v4
         with:
           name: signal-workbench-esp32
-          path: firmware/build/signal-workbench-esp32.bin
+          path: |
+            firmware/build/signal-workbench-esp32.bin
+            firmware/build/signal-workbench-esp32.json
           if-no-files-found: error
 
   pages:

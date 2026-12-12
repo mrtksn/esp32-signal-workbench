@@ -314,5 +314,15 @@
       400000
     ],
     "liveMs": 100
+  },
+  "firmware": {
+    "sources": [
+      "firmware/",
+      "https://mrtksn.github.io/esp32-signal-workbench/firmware/"
+    ],
+    "info": "signal-workbench-esp32.json",
+    "project": "signal_workbench",
+    "baud": 460800,
+    "maxBytes": 16777216
   }
 }

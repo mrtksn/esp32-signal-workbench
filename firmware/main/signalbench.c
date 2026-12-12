@@ -33,7 +33,7 @@
 #define LEASE_MS 900
 #define COMMAND_BYTES 8192
 #define MHZ 240
-#define FIRMWARE "signal-workbench/2.1"
+#define FIRMWARE "signal-workbench/2.1" /* keep PROJECT_VER in firmware/CMakeLists.txt equal */
 #define I2C_WRITE_MAX 32
 #define I2C_READ_MAX 64
 #define I2C_TIMEOUT_MS 20

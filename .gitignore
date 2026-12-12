@@ -9,3 +9,4 @@ firmware/sdkconfig.old
 _site/
 coverage/
 captures/
+web/firmware/
