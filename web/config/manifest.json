@@ -1,5 +1,5 @@
 {
-  "revision": "flash1",
+  "revision": "qmc1",
   "resources": {
     "board": "board.json",
     "defaults": "defaults.json",

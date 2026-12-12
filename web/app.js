@@ -400,6 +400,8 @@ function i2cXfer(addr,write,read){
  if(!connected)return Promise.reject(Error('Connect the board first.'));
  return transport.command('i2cXfer',{sda:bus.sda,scl:bus.scl,pullups:bus.pullups,hz:bus.hz,addr,write:I.toHex(write),read},3000).then(r=>I.fromHex(r.data));
 }
+/* Bus recovery for a chip that stops answering: a scan, which closes and reopens the bus and probes it. */
+function resetI2C(){const bus=M.bus(preset());return demo||!bus?Promise.resolve():transport.command('i2cScan',{sda:bus.sda,scl:bus.scl,pullups:bus.pullups},10000);}
 async function scanI2C(){
  const bus=M.bus(preset());if(!bus||!ready()||i2cState.busy)return;
  stopI2CLive();Object.assign(i2cState,{busy:true,scan:null,devices:[]});renderI2C();drawState();
@@ -440,12 +442,12 @@ function renderI2C(){
 }
 async function startI2CLive(device){
  stopI2CLive();const L={device,points:[],track:I.tracker(),last:null,timer:null,started:Date.now(),count:0};i2cState.live=L;renderI2C();
- try{await I.start(device,i2cXfer);}catch(e){if(i2cState.live===L){stopI2CLive();showError(e);}return;}
+ try{await I.start(device,i2cXfer,resetI2C);}catch(e){if(i2cState.live===L){stopI2CLive();showError(e);}return;}
  log('i2c',`${demo?'[SIMULATED] ':''}Live readout: ${device.name} at ${I.address(device.addr)}`);stepI2CLive(L);
 }
 async function stepI2CLive(L){
  if(i2cState.live!==L)return;
- try{const s=await I.sample(L.device,i2cXfer);if(i2cState.live!==L)return;s.t=Date.now()-L.started;L.points.push(s);if(L.points.length>300)L.points.shift();if(!s.overflow)L.track.add(s);L.last=s;L.count++;renderI2CLive();}
+ try{const s=await I.sample(L.device,i2cXfer,resetI2C);if(i2cState.live!==L)return;if(s.invalid){L.timer=setTimeout(()=>stepI2CLive(L),M.I2C.liveMs);return;}s.t=Date.now()-L.started;L.points.push(s);if(L.points.length>300)L.points.shift();if(!s.overflow)L.track.add(s);L.last=s;L.count++;renderI2CLive();}
  catch(e){if(i2cState.live===L){stopI2CLive();showError(e);}return;}
  if(i2cState.live===L)L.timer=setTimeout(()=>stepI2CLive(L),M.I2C.liveMs);
 }

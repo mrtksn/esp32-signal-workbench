@@ -33,7 +33,7 @@
 #define LEASE_MS 900
 #define COMMAND_BYTES 8192
 #define MHZ 240
-#define FIRMWARE "signal-workbench/2.1" /* keep PROJECT_VER in firmware/CMakeLists.txt equal */
+#define FIRMWARE "signal-workbench/2.2" /* keep PROJECT_VER in firmware/CMakeLists.txt equal */
 #define I2C_WRITE_MAX 32
 #define I2C_READ_MAX 64
 #define I2C_TIMEOUT_MS 20
@@ -372,6 +372,7 @@ static void i2c_transfer(cJSON *cmd) {
   if(n%2||n/2>I2C_WRITE_MAX||count<0||count>I2C_READ_MAX||(!n&&!count)) { reply(cmd,"Write 0-32 hex bytes and read 0-64 bytes, at least one byte in all");return; }
   for(size_t k=0;k<n;k+=2) { int hi=hex_nibble(hex[k]),lo=hex_nibble(hex[k+1]);if(hi<0||lo<0) { reply(cmd,"I2C write data must be hexadecimal");return; }out[k/2]=(uint8_t)(hi<<4|lo); }
   const char *error=i2c_open(cmd);if(error) { reply(cmd,error);return; }
+  memset(in,0xFF,sizeof in);   /* a read the driver reports done without data shows as an idle bus, never as stack bytes */
   i2c_device_config_t dc={.dev_addr_length=I2C_ADDR_BIT_LEN_7,.device_address=(uint16_t)addr,.scl_speed_hz=(uint32_t)hz};
   i2c_master_dev_handle_t d;if(i2c_master_bus_add_device(i2c_bus,&dc,&d)!=ESP_OK) { reply(cmd,"Cannot address the I2C device");return; }
   esp_err_t r=n&&count?i2c_master_transmit_receive(d,out,n/2,in,count,I2C_TIMEOUT_MS):n?i2c_master_transmit(d,out,n/2,I2C_TIMEOUT_MS):i2c_master_receive(d,in,count,I2C_TIMEOUT_MS);

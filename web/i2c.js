@@ -13,7 +13,9 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 /* Magnetometers return {x,y,z} in µT in the chip's own axes, plus ready/overflow flags.
  * id: register read for identification; match: bytes → variant (truthy) or null.
  * init: register writes [reg, value] that start continuous measurement.
- * trigger/waitMs: a write that starts one measurement, before each read. */
+ * trigger/waitMs: a write that starts one measurement, before each read.
+ * retries: failed reads to retry 25 ms apart before the bus is reset and the chip restarted.
+ * decode may flag stopped (the chip fell back to standby: restart it) or invalid (skip the reading). */
 const AK={0x05:['AK09911',.6],0x04:['AK09912',.15],0x08:['AK09913',.15],0x10:['AK09915',.15],0x09:['AK09916',.15],0x0C:['AK09918',.15]};
 const IMU={0x68:'MPU-6050',0x70:'MPU-6500',0x71:'MPU-9250',0x73:'MPU-9255',0x19:'MPU-6886',0x12:'ICM-20602',0x98:'ICM-20689'};
 const BARO={0x55:'BMP180',0x58:'BMP280',0x60:'BME280',0x61:'BME680'};
@@ -32,6 +34,13 @@ const CHIPS=[
   init:[[0x20,0x70],[0x21,0x00],[0x23,0x0C],[0x24,0x40],[0x22,0x00]],read:{reg:0xA8,len:6},decode:b=>({x:i16le(b,0)/68.42,y:i16le(b,2)/68.42,z:i16le(b,4)/68.42,ready:true,overflow:false})},
  {key:'lis2mdl',name:'ST LIS2MDL',kind:'Magnetometer',addrs:[0x1E],id:{reg:0x4F,len:1},match:b=>b[0]===0x40?{name:'LIS2MDL'}:null,
   init:[[0x60,0x8C],[0x62,0x10]],read:{reg:0x68,len:6},decode:b=>({x:i16le(b,0)*.15,y:i16le(b,2)*.15,z:i16le(b,4)*.15,ready:true,overflow:false})},
+ /* QMC7983: the QMC5883L register map with ID 0x32. Measured on a robot-vacuum compass board (0x2D): it
+    needs a read at least every ~150 ms in continuous mode; left alone it NACKs, then resets to standby
+    after a few seconds. Faster than 10 Hz or 64× oversampling its readings break up on that board.
+    Its status register never shows data-ready; −32768 on every axis is its no-data value. */
+ {key:'qmc7983',name:'QST QMC7983',kind:'Magnetometer',addrs:[0x2C,0x2D],id:{reg:0x0D,len:1},match:b=>b[0]===0x32?{name:'QMC7983'}:null,
+  init:[[0x0B,0x01],[0x09,0xD1]],retries:10,read:{reg:0x00,len:10},
+  decode:b=>{const x=i16le(b,0),y=i16le(b,2),z=i16le(b,4);return {x:x/30,y:y/30,z:z/30,ready:true,overflow:!!(b[6]&2),stopped:!(b[9]&3),invalid:x===-32768&&y===-32768&&z===-32768||!(b[9]&3)};}},
  {key:'qmc5883p',name:'QST QMC5883P',kind:'Magnetometer',addrs:[0x2C],id:{reg:0x00,len:1},match:b=>b[0]===0x80?{name:'QMC5883P'}:null,
   init:[[0x29,0x06],[0x0B,0x08],[0x0A,0xCD]],read:{reg:0x01,len:6},decode:b=>({x:i16le(b,0)/37.5,y:i16le(b,2)/37.5,z:i16le(b,4)/37.5,ready:true,overflow:false})},
  {key:'mmc5603',name:'MEMSIC MMC5603',kind:'Magnetometer',addrs:[0x30],id:{reg:0x39,len:1},match:b=>b[0]===0x10?{name:'MMC5603'}:null,
@@ -46,7 +55,7 @@ const CHIPS=[
  {key:'bmp3',name:'Bosch BMP3xx',kind:'Barometer',addrs:[0x76,0x77],id:{reg:0x00,len:1},match:b=>b[0]===0x50?{name:'BMP388'}:b[0]===0x60?{name:'BMP390'}:null}
 ];
 /* What commonly sits at an address, when no ID register confirms a chip. Guesses, labelled as such. */
-const HINTS=[[0x0C,0x0F,'AK09xx / IST8310 / MLX90393 magnetometer'],[0x10,0x13,'BMM150 magnetometer (reads 0 while asleep), VEML7700 light'],[0x1C,0x1C,'LIS3MDL magnetometer, MMA845x accelerometer'],[0x1D,0x1D,'ADXL345 / MMA845x accelerometer'],[0x1E,0x1E,'HMC5883L / LIS3MDL / LIS2MDL magnetometer'],[0x23,0x23,'BH1750 light sensor'],[0x29,0x29,'VL53L0X / VL53L1X distance, TCS34725 colour'],[0x2C,0x2C,'QMC5883P magnetometer'],[0x30,0x30,'MEMSIC MMC magnetometer'],[0x38,0x38,'AHT10 / AHT20 humidity'],[0x3C,0x3D,'SSD1306 / SH1106 OLED display'],[0x40,0x45,'INA219 / INA226 / INA3221 power monitor, PCA9685, SHT3x (0x44/0x45), HTU21D / Si7021 (0x40)'],[0x48,0x4B,'ADS1115 / ADS1015 ADC, TMP102 temperature'],[0x50,0x57,'24Cxx EEPROM, MAX30102 (0x57)'],[0x52,0x52,'VL53L0X / TOF-style rangefinder'],[0x5A,0x5A,'MLX90614 / CCS811'],[0x5C,0x5C,'AM2320 humidity'],[0x68,0x69,'MPU-6050 family IMU, DS3231 / DS1307 clock'],[0x76,0x77,'BMP / BME barometer, MS5611']];
+const HINTS=[[0x0C,0x0F,'AK09xx / IST8310 / MLX90393 magnetometer'],[0x10,0x13,'BMM150 magnetometer (reads 0 while asleep), VEML7700 light'],[0x1C,0x1C,'LIS3MDL magnetometer, MMA845x accelerometer'],[0x1D,0x1D,'ADXL345 / MMA845x accelerometer'],[0x1E,0x1E,'HMC5883L / LIS3MDL / LIS2MDL magnetometer'],[0x23,0x23,'BH1750 light sensor'],[0x29,0x29,'VL53L0X / VL53L1X distance, TCS34725 colour'],[0x2C,0x2D,'QMC5883P (0x2C) / QMC7983 magnetometer'],[0x30,0x30,'MEMSIC MMC magnetometer'],[0x38,0x38,'AHT10 / AHT20 humidity'],[0x3C,0x3D,'SSD1306 / SH1106 OLED display'],[0x40,0x45,'INA219 / INA226 / INA3221 power monitor, PCA9685, SHT3x (0x44/0x45), HTU21D / Si7021 (0x40)'],[0x48,0x4B,'ADS1115 / ADS1015 ADC, TMP102 temperature'],[0x50,0x57,'24Cxx EEPROM, MAX30102 (0x57)'],[0x52,0x52,'VL53L0X / TOF-style rangefinder'],[0x5A,0x5A,'MLX90614 / CCS811'],[0x5C,0x5C,'AM2320 humidity'],[0x68,0x69,'MPU-6050 family IMU, DS3231 / DS1307 clock'],[0x76,0x77,'BMP / BME barometer, MS5611']];
 function hints(addr){return HINTS.filter(([a,b])=>addr>=a&&addr<=b).map(h=>h[2]);}
 function chip(key){return CHIPS.find(c=>c.key===key);}
 const live=c=>!!(c&&c.read&&c.decode);
@@ -75,11 +84,21 @@ async function identify(addr,xfer){
  }
  return {addr,key:null,name:null,kind:null,variant:null,evidence:tried.length?'No ID match · '+tried.join(' · '):'No known chip uses this address',live:false,hints:hints(addr)};
 }
-async function start(device,xfer){const c=chip(device.key);for(const [reg,value] of c?.init||[])await xfer(device.addr,[reg,value],0);}
-async function sample(device,xfer){
+async function start(device,xfer,reset){
+ const c=chip(device.key),run=async()=>{for(const [reg,value] of c?.init||[])await xfer(device.addr,[reg,value],0);};
+ try{await run();}catch(e){if(!c?.retries||!reset)throw e;await reset();await run();}
+}
+/* reset: an optional bus recovery (the page runs a scan) for a chip that stops answering. */
+async function sample(device,xfer,reset){
  const c=chip(device.key);if(!live(c))throw Error('No live readout for this chip yet; dump its registers instead.');
+ const read=async()=>{let error;for(let i=0;i<=(c.retries||0);i++){try{return await xfer(device.addr,[c.read.reg],c.read.len);}catch(e){error=e;if(i<(c.retries||0))await sleep(25);}}throw error;};
  if(c.trigger){await xfer(device.addr,c.trigger,0);await sleep(c.waitMs||10);}
- const bytes=await xfer(device.addr,[c.read.reg],c.read.len);return {...c.decode(bytes,device.variant||{}),raw:toHex(bytes)};
+ let bytes;
+ try{bytes=await read();}
+ catch(e){if(!c.retries||!reset)throw e;await reset();await start(device,xfer);await sleep(120);bytes=await read();}
+ const s=c.decode(bytes,device.variant||{});
+ if(s.stopped)await start(device,xfer);
+ return {...s,raw:toHex(bytes)};
 }
 /* Field strength and the field's angle in the chip's X–Y plane (degrees, 0–360, counter-clockwise from +X). */
 function field(v,offset={x:0,y:0,z:0}){const x=v.x-offset.x,y=v.y-offset.y,z=v.z-offset.z;return {magnitude:Math.hypot(x,y,z),angle:(Math.atan2(y,x)*180/Math.PI+360)%360};}

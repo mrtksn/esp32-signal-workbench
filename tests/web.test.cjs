@@ -182,6 +182,21 @@ test('magnetometer decoding: scales, byte order, axis order and 20-bit values',a
  assert.deepEqual(bus.log.find(([,w])=>w.length===2),[0x0C,[0x31,0x01],0],'AK0991x readout triggers a single measurement');
  await assert.rejects(I.sample({addr:0x76,key:'bmx'},bus.xfer),/No live readout/);
 });
+test('QMC7983: identified by 0x0D = 0x32, retried, recovered with a bus reset and restarted from standby',async()=>{
+ const bus=registerBus({0x2D:{0x0D:0x32}});assert.equal((await I.identify(0x2D,bus.xfer)).name,'QMC7983');
+ const d=await I.identify(0x2D,bus.xfer);await I.start(d,bus.xfer);assert.equal(bus.regs.get(0x2D).r[0x09],0xD1);
+ bus.regs.get(0x2D).r.set([0x7C,0xFF,0xD2,0xFC,0x50,0x02],0);let s=await I.sample(d,bus.xfer);
+ assert.ok(Math.abs(s.x+132/30)<1e-9&&Math.abs(s.y+814/30)<1e-9&&Math.abs(s.z-592/30)<1e-9);assert.equal(s.invalid,false);assert.equal(s.ready,true);
+ /* NACKs for a while after a late read: retried 25 ms apart */
+ let fails=3;const flaky=async(a,w,r)=>{if(r&&fails-->0)throw Error('No acknowledge');return bus.xfer(a,w,r);};assert.equal((await I.sample(d,flaky)).invalid,false);
+ /* Never answers again until the bus is reset; then it has fallen back to standby and is restarted */
+ let stuck=true,resets=0;const dead=async(a,w,r)=>{if(stuck)throw Error('No acknowledge');return bus.xfer(a,w,r);};
+ bus.regs.get(0x2D).r[0x09]=0;await assert.rejects(I.sample(d,dead),/No acknowledge/,'without a reset the error surfaces');
+ s=await I.sample(d,dead,async()=>{resets++;stuck=false;});assert.equal(resets,1);assert.equal(bus.regs.get(0x2D).r[0x09],0xD1);assert.equal(s.invalid,false);
+ /* Reset to standby on its own: the reading is invalid and the chip is restarted */
+ bus.regs.get(0x2D).r[0x09]=0;s=await I.sample(d,bus.xfer);assert.equal(s.invalid,true);assert.equal(bus.regs.get(0x2D).r[0x09],0xD1);
+ bus.regs.get(0x2D).r.set([0,0x80,0,0x80,0,0x80],0);assert.equal((await I.sample(d,bus.xfer)).invalid,true,'−32768 on every axis is no data');
+});
 test('the demo compass identifies, reads a plausible field and yields its hard-iron offset after a full turn',async()=>{
  let now=0;const D=new I.DemoBus(()=>now),xfer=(a,w,r)=>D.xfer(a,w,r),scan=D.scan({sda:21,scl:22,pullups:true});
  assert.deepEqual(scan.found,[0x0D,0x76]);assert.equal(scan.demo,true);
